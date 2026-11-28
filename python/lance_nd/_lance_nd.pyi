@@ -175,8 +175,10 @@ class Table:
         fragments streams its rows to a new fragment, so it holds only a
         read step and a write buffer in memory.
         A fragment below half the target is merged with small fragments that
-        have similar variables, from anywhere in the table. The new fragments
-        thus hold few columns, and the datasets do not keep their order.
+        have the same or nearly the same variables, from anywhere in the
+        table. The variables that nearly all fragments hold do not count for
+        this. A fragment without a fragment like it stays as it is. The
+        datasets do not keep their order.
         A fragment above twice the target is split. A fragment with at least
         ``deleted_fraction`` deleted datasets (default 0.1) is written again
         without them. Groups of fragments rewrite in

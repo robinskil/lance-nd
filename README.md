@@ -147,10 +147,12 @@ compresses them. Each row stores its size in memory in the
 column `__stats__memory`, so a compaction plans without reading the data.
 Tables stay the same format, and lance-nd 0.2 and 0.3 ignore the column.
 
-A compaction merges small fragments with similar variables from anywhere in
-the table. For a table with many variables, where each row has only some of
-them, the fragments thus stay narrow and compaction stays fast. A compaction
-does not keep the row order.
+A compaction merges small fragments from anywhere in the table, but only
+fragments with the same or nearly the same variables. The variables that
+nearly all fragments hold, the base, do not count for this. A fragment
+without a fragment like it stays as it is. For a table with many variables,
+where each row has only some of them, the fragments thus stay narrow and
+compaction stays fast. A compaction does not keep the row order.
 
 A writer can do the same at write time with `WriteOptions::group_variables`
 (`group_variables=True` in Python). It keeps one open fragment file per

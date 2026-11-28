@@ -67,6 +67,13 @@ async fn ids(dataset: &Dataset) -> Vec<i64> {
         .collect()
 }
 
+/// The ids of the rows in order: a compaction does not keep the row order.
+async fn sorted_ids(dataset: &Dataset) -> Vec<i64> {
+    let mut ids = ids(dataset).await;
+    ids.sort_unstable();
+    ids
+}
+
 #[tokio::test]
 async fn delete_by_global_attribute() {
     let dir = tempfile::tempdir().unwrap();
@@ -123,15 +130,19 @@ async fn compact_merges_fragments_and_drops_deleted_rows() {
         .unwrap();
     // Lance drops a fragment when each of its rows is deleted.
     assert_eq!(dataset.get_fragments().len(), 9);
-    let expected: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
+    let mut expected: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
 
     let metrics = compact(&mut dataset, &CompactOptions::default())
         .await
         .unwrap();
     assert_eq!(metrics.fragments_removed, 9);
-    assert_eq!(dataset.get_fragments().len(), 1);
+    // The rows with `temp` and the rows without it stay apart.
+    assert_eq!(dataset.get_fragments().len(), 2);
     assert_eq!(dataset.count_deleted_rows().await.unwrap(), 0);
-    let rows: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
+    let mut rows: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
+    let key = |row: &NdRecordBatch| format!("{:?}", row.attributes());
+    rows.sort_by_key(key);
+    expected.sort_by_key(key);
     assert_eq!(rows.len(), expected.len());
     for (row, want) in rows.iter().zip(&expected) {
         assert_eq!(row.schema(), want.schema());
@@ -257,9 +268,9 @@ async fn cleanup_removes_old_versions() {
         .unwrap();
     assert!(stats.old_versions > 0, "{stats:?}");
     assert!(stats.bytes_removed > 0, "{stats:?}");
-    assert_eq!(ids(&dataset).await, [1, 2, 3, 4, 5]);
+    assert_eq!(sorted_ids(&dataset).await, [1, 2, 3, 4, 5]);
     let reopened = Dataset::open(dataset.uri()).await.unwrap();
-    assert_eq!(ids(&reopened).await, [1, 2, 3, 4, 5]);
+    assert_eq!(sorted_ids(&reopened).await, [1, 2, 3, 4, 5]);
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use crate::cast::Casting;
 use crate::encode::{RowDecoder, encode_rows};
 use crate::error::{Error, Result};
-use crate::format::check_format;
+use crate::format::upgrade_format;
 use crate::memory::{MEMORY_COLUMN, add_memory, memory_sum};
 use crate::options::ColumnOptions;
 use crate::schema::{conform_batch, holds, merge_field};
@@ -135,10 +135,10 @@ impl NdWriter {
     /// does not exist. `options.mode` is ignored.
     #[tracing::instrument(skip_all, fields(uri = %uri), err)]
     pub async fn append(uri: &str, options: &WriteOptions) -> Result<Self> {
-        let dataset = open_existing(uri, &options.storage_options)
+        let mut dataset = open_existing(uri, &options.storage_options)
             .await?
             .ok_or_else(|| Error::TableNotFound(uri.to_string()))?;
-        check_format(&dataset)?;
+        upgrade_format(&mut dataset).await?;
         let defaults = table_defaults(&dataset, options)?;
         let stats = table_has_stats(&dataset);
         let schema = (Schema::from(dataset.schema()), dataset.schema().clone());

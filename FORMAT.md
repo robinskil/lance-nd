@@ -136,6 +136,12 @@ hold `:` itself. In Lance SQL, the name needs backticks:
 ## 8. Format version
 
 The table schema metadata key `lance_nd:format` holds the format version of
-the table. This document specifies version `1`. A writer sets the key when
+the table. This document specifies version `2`. A writer sets the key when
 it creates or overwrites a table. A reader rejects a table without the key,
 or with another version. A change of this format gets a new version.
+
+Version `2` has the layout of version `1`. In version `2`, a fragment can
+hold several pages of a variable that is absent in some of its rows. Lance 14
+and older cannot read such a fragment, so a reader on Lance 14 rejects
+version `2`. A reader of version `2` also reads version `1`. A writer sets a
+table of version `1` to version `2` before it adds or rewrites rows.

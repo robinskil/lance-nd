@@ -23,7 +23,7 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 
 use crate::error::Result;
-use crate::format::check_format;
+use crate::format::{check_format, upgrade_format};
 use crate::memory::{MEMORY_COLUMN, absent_bits, add_memory, row_memory};
 use crate::schema::{conform_batch, fill_hidden_nulls};
 use crate::stream::FragmentStream;
@@ -173,6 +173,9 @@ pub async fn compact(dataset: &mut Dataset, options: &CompactOptions) -> Result<
     }
     let tasks = plan(&pieces, &columns, target, options.deleted_fraction);
     let mut metrics = CompactionStats::default();
+    if !tasks.is_empty() {
+        upgrade_format(dataset).await?;
+    }
     let read_version = dataset.version().version;
     let mut groups = Vec::with_capacity(tasks.len());
     let shared = Arc::new(dataset.clone());

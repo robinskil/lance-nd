@@ -45,7 +45,7 @@ mod writer;
 pub use cast::Casting;
 pub use encode::{RowDecoder, encode_rows};
 pub use error::{Error, Result};
-pub use format::{FORMAT_VERSION, check_format, open, open_with};
+pub use format::{FORMAT_VERSION, READ_VERSION, check_format, open, open_with};
 /// The DataFusion version of Lance, to build filters.
 pub use lance::deps::datafusion;
 pub use maintenance::{

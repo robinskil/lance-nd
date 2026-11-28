@@ -25,7 +25,7 @@ use nd_arrow_array::extension::{VALUES_FIELD, is_nd_field};
 
 use crate::cast::{Casting, allowed, promote_type};
 use crate::error::{Error, Result};
-use crate::format::check_format;
+use crate::format::{check_format, upgrade_format};
 use crate::schema::fill_hidden_nulls;
 use crate::stats::stats_column;
 
@@ -64,6 +64,10 @@ pub(crate) async fn widen_all(
     }
     if columns.is_empty() {
         return Ok(());
+    }
+    // A detached widen makes no table version: its writer set the format.
+    if !detached {
+        upgrade_format(dataset).await?;
     }
     rewrite(dataset, &columns, detached).await
 }

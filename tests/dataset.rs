@@ -658,6 +658,48 @@ async fn a_table_has_the_format_key() {
     assert_eq!(format.map(String::as_str), Some(lance_nd::FORMAT_VERSION));
 }
 
+/// A table of one row with the format key set to `version`.
+async fn table_of_format(dir: &tempfile::TempDir, version: &str) -> Dataset {
+    let options = WriteOptions::default();
+    let mut dataset = write(&uri(dir), rows(vec![stations(vec![1.0])]), &options)
+        .await
+        .unwrap();
+    let entry = ("lance_nd:format".to_string(), Some(version.to_string()));
+    dataset.update_schema_metadata([entry]).await.unwrap();
+    dataset
+}
+
+fn format_of(dataset: &Dataset) -> Option<&str> {
+    let format = dataset.schema().metadata.get("lance_nd:format");
+    format.map(String::as_str)
+}
+
+#[tokio::test]
+async fn a_table_of_the_earlier_format_reads_and_a_write_sets_the_format() {
+    let dir = tempfile::tempdir().unwrap();
+    table_of_format(&dir, lance_nd::READ_VERSION).await;
+    // A read leaves the format as it is.
+    let mut dataset = lance_nd::open(&uri(&dir)).await.unwrap();
+    let read: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(format_of(&dataset), Some(lance_nd::READ_VERSION));
+
+    let options = WriteOptions::default();
+    append(&mut dataset, rows(vec![stations(vec![2.0])]), &options)
+        .await
+        .unwrap();
+    assert_eq!(format_of(&dataset), Some(lance_nd::FORMAT_VERSION));
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_table_of_a_later_format_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    table_of_format(&dir, "3").await;
+    let result = lance_nd::open(&uri(&dir)).await;
+    assert!(matches!(result, Err(Error::InvalidTable(_))));
+}
+
 #[tokio::test]
 async fn a_table_without_the_format_key_is_rejected() {
     let dir = tempfile::tempdir().unwrap();

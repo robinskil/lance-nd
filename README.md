@@ -133,6 +133,11 @@ so a new major version of Lance is a breaking change of the Rust API.
 lance-nd 0.3 uses Lance 14. It reads and changes the tables of lance-nd 0.2,
 and lance-nd 0.2 reads and changes the tables of 0.3.
 
+This version uses Lance 15 and writes table format 2. It reads tables of
+format 1, and sets a table to format 2 when it adds or rewrites rows. lance-nd
+0.4 and older use Lance 14, which cannot read each fragment of format 2, so
+they reject a table of format 2.
+
 From lance-nd 0.4, `target_fragment_bytes` is a size in memory, for writes
 and compactions. A writer streams rows to an open fragment file and closes
 the file at this size, so it holds only `write_buffer_bytes` (default 32 MiB)

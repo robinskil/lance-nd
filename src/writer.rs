@@ -816,6 +816,7 @@ async fn commit_rows(
             update_mode: None,
             inserted_rows_filter: None,
             updated_fragment_offsets: None,
+            mem_wal_dir_id: None,
         };
         let version = base.version().version;
         match CommitBuilder::new(Arc::new(base.clone()))

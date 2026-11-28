@@ -268,6 +268,7 @@ async fn commit_files(
         update_mode: None,
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
+        mem_wal_dir_id: None,
     };
     *dataset = CommitBuilder::new(Arc::new(dataset.clone()))
         .with_detached(detached)

@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
-arrow = { version = "58", default-features = false }
+arrow = { version = "59", default-features = false }
 lance-nd = { path = ".." }
 libfuzzer-sys = "0.4"
 

@@ -115,7 +115,8 @@ async fn projected_read_of_many_variables() {
     let dataset = write(uri, rows, &options).await.unwrap();
     let write_time = start.elapsed();
     let columns = dataset.schema().fields.len();
-    assert_eq!(columns, sizes.variables + 1);
+    // The variables, the global attributes and the memory column.
+    assert_eq!(columns, sizes.variables + 2);
     println!(
         "write: {} datasets, {} variables, {} per dataset: {:.2?} ({:.0} datasets/s), {} versions, {} fragments, {:.1} MB",
         sizes.datasets,

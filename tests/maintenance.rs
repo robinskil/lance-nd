@@ -136,8 +136,8 @@ async fn compact_merges_fragments_and_drops_deleted_rows() {
         .await
         .unwrap();
     assert_eq!(metrics.fragments_removed, 9);
-    // The rows with `temp` and the rows without it stay apart.
-    assert_eq!(dataset.get_fragments().len(), 2);
+    // The rows without `temp` fall within the group of the rows with it.
+    assert_eq!(dataset.get_fragments().len(), 1);
     assert_eq!(dataset.count_deleted_rows().await.unwrap(), 0);
     let mut rows: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
     let key = |row: &NdRecordBatch| format!("{:?}", row.attributes());
@@ -216,8 +216,9 @@ async fn compact_splits_a_large_fragment_by_size() {
     let mut writer = NdWriter::create(&uri, &WriteOptions::default())
         .await
         .unwrap();
+    // Rows of one kind: each has `temp`, so the writer makes one fragment.
     writer
-        .write(stream::iter((0..12).map(|id| Ok(row(id)))))
+        .write(stream::iter((0..12).map(|id| Ok(row(2 * id)))))
         .await
         .unwrap();
     let mut dataset = writer.finish().await.unwrap();
@@ -280,13 +281,14 @@ async fn compact_rewrites_a_fragment_with_deleted_rows() {
     let mut writer = NdWriter::create(&uri, &WriteOptions::default())
         .await
         .unwrap();
+    // Rows of one kind: each has `temp`, so the writer makes one fragment.
     writer
-        .write(stream::iter((0..8).map(|id| Ok(row(id)))))
+        .write(stream::iter((0..8).map(|id| Ok(row(2 * id)))))
         .await
         .unwrap();
     let mut dataset = writer.finish().await.unwrap();
     assert_eq!(dataset.get_fragments().len(), 1);
-    delete(&mut dataset, "__global_attrs__.id IN ('r2', 'r5')")
+    delete(&mut dataset, "__global_attrs__.id IN ('r4', 'r10')")
         .await
         .unwrap();
     assert_eq!(dataset.count_deleted_rows().await.unwrap(), 2);
@@ -297,7 +299,7 @@ async fn compact_rewrites_a_fragment_with_deleted_rows() {
     assert_eq!(metrics.fragments_removed, 1);
     assert_eq!(dataset.get_fragments().len(), 1);
     assert_eq!(dataset.count_deleted_rows().await.unwrap(), 0);
-    assert_eq!(ids(&dataset).await, [0, 1, 3, 4, 6, 7]);
+    assert_eq!(ids(&dataset).await, [0, 2, 6, 8, 12, 14]);
 }
 
 #[tokio::test]

@@ -148,9 +148,11 @@ column `__stats__memory`, so a compaction plans without reading the data.
 Tables stay the same format, and lance-nd 0.2 and 0.3 ignore the column.
 
 A compaction merges small fragments from anywhere in the table, but only
-fragments with the same or nearly the same variables. The variables that
-nearly all fragments hold, the base, do not count for this. A fragment
-without a fragment like it stays as it is. For a table with many variables,
+fragments with the same or nearly the same variables. A fragment always
+joins a group that holds each of its variables. A fragment with other
+variables joins a group only when it shares at least half of the variables of
+both. A fragment without a group to join stays as it is. A writer groups
+rows by the same rule. For a table with many variables,
 where each row has only some of them, the fragments thus stay narrow and
 compaction stays fast. A compaction does not keep the row order.
 

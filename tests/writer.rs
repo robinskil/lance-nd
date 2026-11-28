@@ -475,7 +475,8 @@ async fn buffered_rows_with_other_variables() {
     let dir = tempfile::tempdir().unwrap();
     let batches = vec![sst(2, "a"), station_var("pressure"), sst(3, "b")];
     let dataset = write_one_by_one(&uri(&dir), batches, &WriteOptions::default()).await;
-    assert_eq!(dataset.get_fragments().len(), 1);
+    // Rows that share no variable stay apart, in row order.
+    assert_eq!(dataset.get_fragments().len(), 3);
     let names: Vec<Vec<String>> = read_all(&dataset)
         .await
         .iter()
@@ -611,7 +612,8 @@ async fn absent_large_variable_in_buffered_batches() {
         })
         .collect();
     let dataset = write_one_by_one(&uri(&dir), batches, &WriteOptions::default()).await;
-    assert_eq!(dataset.get_fragments().len(), 1);
+    // The row with `pressure` shares no variable with the rows with `psal`.
+    assert_eq!(dataset.get_fragments().len(), 2);
     let read = read_all(&dataset).await;
     assert_eq!(read.len(), 40);
     assert!(read[0].column_by_name("psal").is_none());
@@ -631,7 +633,8 @@ async fn absent_variable_in_a_fragment_of_many_rows() {
         })
         .collect();
     let dataset = write_one_by_one(&uri(&dir), batches, &WriteOptions::default()).await;
-    assert_eq!(dataset.get_fragments().len(), 1);
+    // 4 rows with `pressure` and 4 runs of rows with `psal`, in row order.
+    assert_eq!(dataset.get_fragments().len(), 8);
     assert_eq!(read_all(&dataset).await.len(), 2000);
 }
 
@@ -933,20 +936,20 @@ fn grouped() -> WriteOptions {
 async fn variable_groups_make_few_narrow_fragments() {
     let dir = tempfile::tempdir().unwrap();
     let dataset = write_one_by_one(&uri(&dir), cycled_rows(), &grouped()).await;
-    // A group holds at most 4 sets: 4 times the columns of a row.
+    // The sets share no variable: each set is a group of its own.
     let fragments = dataset.get_fragments();
-    assert_eq!(fragments.len(), 2);
+    assert_eq!(fragments.len(), 8);
     let all = dataset.schema().fields_pre_order().count();
     for fragment in &fragments {
-        assert_eq!(fragment.metadata().physical_rows, Some(40));
-        // Each fragment holds the columns of its 4 sets only.
+        assert_eq!(fragment.metadata().physical_rows, Some(10));
+        // Each fragment holds the columns of its set only.
         let fields: usize = fragment
             .metadata()
             .files
             .iter()
             .map(|file| file.fields.len())
             .sum();
-        assert!(fields < all * 3 / 4, "{fields} of {all} fields");
+        assert!(fields < all / 4, "{fields} of {all} fields");
     }
     let mut values: Vec<(String, usize)> = read_all(&dataset)
         .await
@@ -967,7 +970,8 @@ async fn variable_groups_make_few_narrow_fragments() {
 async fn without_variable_groups_runs_split_the_fragments() {
     let dir = tempfile::tempdir().unwrap();
     let dataset = write_one_by_one(&uri(&dir), cycled_rows(), &WriteOptions::default()).await;
-    assert_eq!(dataset.get_fragments().len(), 20);
+    // No two neighbors share a variable: each row is a fragment.
+    assert_eq!(dataset.get_fragments().len(), 80);
 }
 
 #[tokio::test]
@@ -978,8 +982,8 @@ async fn variable_groups_write_the_largest_group_above_the_limit() {
         ..grouped()
     };
     let dataset = write_one_by_one(&uri(&dir), cycled_rows(), &options).await;
-    // A group of 4 sets is written when the next group starts.
-    assert_eq!(dataset.get_fragments().len(), 20);
+    // One group at a time cannot hold the 8 sets: more than 8 fragments.
+    assert!(dataset.get_fragments().len() > 8);
     assert_eq!(dataset.count_rows(None).await.unwrap(), 80);
 }
 

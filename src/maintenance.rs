@@ -22,6 +22,7 @@ use lance::table::format::{Fragment, Manifest};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 
+use crate::alike::joins;
 use crate::error::Result;
 use crate::format::{check_format, upgrade_format};
 use crate::memory::{MEMORY_COLUMN, absent_bits, add_memory, row_memory};
@@ -120,10 +121,11 @@ fn parallel_groups(options: &CompactOptions) -> usize {
 
 /// Merge small fragments, split large fragments and remove deleted rows.
 /// Small fragments merge only with fragments that have the same or nearly
-/// the same variables, from anywhere in the table. The variables that
-/// nearly all fragments hold, the base, do not count for this. A fragment
-/// without a fragment like it stays as it is, so a new fragment never has
-/// mostly absent variables. The rows do not keep their order.
+/// the same variables, from anywhere in the table. A fragment always joins
+/// a group that holds each of its variables. A fragment with other
+/// variables joins a group only when it shares at least half of the
+/// variables of both. A fragment without a group to join stays as it is.
+/// The rows do not keep their order.
 ///
 /// The plan uses the size of each fragment in memory, from the memory
 /// column, or measured from its rows. Each group of
@@ -323,74 +325,38 @@ async fn piece_of(dataset: &Dataset, fragment: &Fragment) -> Result<Piece> {
     })
 }
 
-/// The share of the fragments that hold a common column. Such a column,
-/// for example a base variable or the memory column, does not show that
-/// two fragments are alike.
-const COMMON_SHARE: f64 = 0.9;
-
-/// The least share of the varying columns of a fragment and its group that
-/// both hold, for the fragment to join the group.
-const MIN_SHARED: f64 = 0.5;
-
 /// The number of hashes in the similarity key of a fragment.
 const SIGNATURE_HASHES: u64 = 4;
 
-/// The columns that at least [`COMMON_SHARE`] of the fragments hold.
-fn common_columns(columns: &[Vec<usize>]) -> HashSet<usize> {
-    let mut holders: HashMap<usize, usize> = HashMap::new();
-    for column in columns.iter().flatten() {
-        *holders.entry(*column).or_default() += 1;
-    }
-    let least = columns.len() as f64 * COMMON_SHARE;
-    holders
-        .into_iter()
-        .filter(|(_, count)| *count as f64 >= least)
-        .map(|(column, _)| column)
-        .collect()
-}
-
-/// The varying columns of a group of fragments.
+/// A group of fragments in a plan.
 #[derive(Default)]
-struct Alike {
+struct PlanGroup {
+    members: Vec<usize>,
+    /// The columns of all members.
     union: HashSet<usize>,
-    /// The fewest varying columns of a fragment of the group.
-    narrowest: Option<usize>,
-}
-
-impl Alike {
-    /// `true` when a fragment with the varying columns `varying` is like
-    /// the group: the columns that it shares with the group are at least
-    /// [`MIN_SHARED`] of the columns of both, and each fragment of the
-    /// group still holds at least that share. The first fragment always
-    /// fits.
-    fn fits(&self, varying: &[usize]) -> bool {
-        let Some(narrowest) = self.narrowest else {
-            return true;
-        };
-        let shared = varying.iter().filter(|c| self.union.contains(c)).count();
-        let all = self.union.len() + varying.len() - shared;
-        let least = all as f64 * MIN_SHARED;
-        shared as f64 >= least && narrowest.min(varying.len()) as f64 >= least
-    }
-
-    fn add(&mut self, varying: &[usize]) {
-        self.union.extend(varying.iter().copied());
-        let narrowest = self.narrowest.unwrap_or(usize::MAX).min(varying.len());
-        self.narrowest = Some(narrowest);
-    }
+    /// The live bytes of all members.
+    bytes: f64,
+    /// `true` when the group is too near the target to take a fragment.
+    full: bool,
 }
 
 /// The groups of fragments to rewrite, as indexes.
 ///
 /// A fragment needs work when it is below half of `target`, above twice
 /// `target` with more than one row, or has at least `deleted_fraction` of
-/// its rows deleted. The plan compares these fragments by their varying
-/// columns: their `columns` without the [`common_columns`] of the table.
-/// Fragments with the same varying columns come together, and then
-/// fragments that are alike, by a MinHash signature. Each run becomes a
-/// group while each fragment is like the group, see [`Alike::fits`], and
-/// the live bytes stay below `target`. A fragment without a fragment like
-/// it stays as it is, except when it needs a rewrite of its own.
+/// its rows deleted. These fragments are sorted by a MinHash signature of
+/// their `columns`, so that fragments with similar variables come next to
+/// each other. Then each fragment goes to a group that it can join, see
+/// [`joins`], while the live bytes of the group stay below `target`:
+///
+/// 1. A group that holds each column of the fragment. A fragment thus
+///    always joins a group that it falls within, from anywhere in the plan.
+/// 2. Else the newest group, when the fragment shares enough columns to
+///    add its own columns to it.
+/// 3. Else a new group.
+///
+/// A group of one fragment that needs no rewrite of its own stays as it
+/// is: the fragment has no fragment like it.
 fn plan(
     pieces: &[Piece],
     columns: &[Vec<usize>],
@@ -399,46 +365,67 @@ fn plan(
 ) -> Vec<Vec<usize>> {
     let small = |p: &Piece| p.bytes < target / 2;
     let rewrite = |p: &Piece| needs_rewrite(p, target, deleted_fraction);
-    let common = common_columns(columns);
-    let varying = |i: usize| -> Vec<usize> {
-        let own = columns[i].iter().copied();
-        own.filter(|column| !common.contains(column)).collect()
-    };
-    // The same varying columns sort together, also when a signature is equal.
-    let mut candidates: Vec<(Vec<u64>, Vec<usize>, usize)> = (0..pieces.len())
+    // The same columns sort together, also when a signature is equal.
+    let mut candidates: Vec<(Vec<u64>, &Vec<usize>, usize)> = (0..pieces.len())
         .filter(|&i| small(&pieces[i]) || rewrite(&pieces[i]))
-        .map(|i| {
-            let varying = varying(i);
-            (signature(&varying), varying, i)
-        })
+        .map(|i| (signature(&columns[i]), &columns[i], i))
         .collect();
     candidates.sort_unstable();
 
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut group: Vec<usize> = Vec::new();
-    let mut alike = Alike::default();
-    let mut bytes = 0.0;
-    let close = |group: &mut Vec<usize>, groups: &mut Vec<Vec<usize>>| {
-        if group.len() > 1 || group.first().is_some_and(|&i| rewrite(&pieces[i])) {
-            group.sort_unstable();
-            groups.push(std::mem::take(group));
-        }
-        group.clear();
-    };
-    for (_, varying, i) in candidates {
+    let mut groups: Vec<PlanGroup> = Vec::new();
+    // The groups that hold each column, to find the groups of case 1.
+    let mut holders: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (_, own, i) in candidates {
         let piece = &pieces[i];
-        let piece_bytes = piece.row_bytes() * piece.live_rows() as f64;
-        if !group.is_empty() && (!alike.fits(&varying) || bytes + piece_bytes > target as f64) {
-            close(&mut group, &mut groups);
-            alike = Alike::default();
-            bytes = 0.0;
+        let bytes = piece.row_bytes() * piece.live_rows() as f64;
+        let room = |group: &PlanGroup| group.bytes + bytes <= target as f64;
+        // The groups with the rarest column of the fragment are the fewest.
+        let rarest = own
+            .iter()
+            .map(|column| holders.get(column).map_or(&[][..], Vec::as_slice))
+            .min_by_key(|groups| groups.len())
+            .unwrap_or(&[]);
+        let mut found = None;
+        for &index in rarest {
+            let group = &mut groups[index];
+            if group.full || !own.iter().all(|column| group.union.contains(column)) {
+                continue;
+            }
+            if room(group) {
+                found = Some(index);
+                break;
+            }
+            // A group above half the target takes few more fragments.
+            group.full = group.bytes >= target as f64 / 2.0;
         }
-        group.push(i);
-        alike.add(&varying);
-        bytes += piece_bytes;
+        let found = found.or_else(|| {
+            let index = groups.len().checked_sub(1)?;
+            let group = &groups[index];
+            let shared = own.iter().filter(|c| group.union.contains(c)).count();
+            let new = own.len() - shared;
+            (!group.full && room(group) && joins(shared, new, group.union.len())).then_some(index)
+        });
+        let index = found.unwrap_or_else(|| {
+            groups.push(PlanGroup::default());
+            groups.len() - 1
+        });
+        let group = &mut groups[index];
+        group.members.push(i);
+        group.bytes += bytes;
+        for column in own {
+            if group.union.insert(*column) {
+                holders.entry(*column).or_default().push(index);
+            }
+        }
     }
-    close(&mut group, &mut groups);
     groups
+        .into_iter()
+        .filter(|group| group.members.len() > 1 || rewrite(&pieces[group.members[0]]))
+        .map(|mut group| {
+            group.members.sort_unstable();
+            group.members
+        })
+        .collect()
 }
 
 /// A MinHash signature of `columns`: similar sets of columns get similar
@@ -916,17 +903,22 @@ mod tests {
         assert!(plan(&pieces, &same(3), 100, 0.1).is_empty());
     }
 
-    /// Fragments with the base columns 0 to 9 and the `varying` columns.
+    /// Fragments with the base columns 0 to 2 and the `varying` columns.
     fn with_base(varying: &[&[usize]]) -> Vec<Vec<usize>> {
-        let fragment = |own: &&[usize]| (0..10).chain(own.iter().copied()).collect();
+        let fragment = |own: &&[usize]| (0..3).chain(own.iter().copied()).collect();
         varying.iter().map(fragment).collect()
     }
 
+    /// The group of `groups` with the fragment `index`.
+    fn group_of(groups: &[Vec<usize>], index: usize) -> Option<&Vec<usize>> {
+        groups.iter().find(|group| group.contains(&index))
+    }
+
     #[test]
-    fn plan_ignores_the_base_and_groups_by_the_varying_columns() {
-        let pieces = [piece(10, 1, 0); 7];
-        // Two kinds in a mixed order, a fragment near the first kind, a
-        // fragment with other columns, and a fragment of the base only.
+    fn plan_keeps_kinds_apart_and_merges_near_equal_fragments() {
+        let pieces = [piece(10, 1, 0); 6];
+        // Two kinds in a mixed order, a fragment with one more column than
+        // the first kind, and a fragment with other columns.
         let columns = with_base(&[
             &[20, 21, 22],
             &[30, 31],
@@ -934,13 +926,28 @@ mod tests {
             &[30, 31],
             &[20, 21, 22, 23],
             &[40, 41, 42],
-            &[],
         ]);
-        assert_eq!(common_columns(&columns), (0..10).collect());
         let mut groups = plan(&pieces, &columns, 100, 0.1);
         groups.sort();
-        // The base makes no fragments alike: 5 and 6 stay as they are.
+        // The fragment 5 has no fragment like it, so it stays as it is.
         assert_eq!(groups, [vec![0, 2, 4], vec![1, 3]]);
+    }
+
+    #[test]
+    fn plan_always_merges_a_fragment_that_falls_within_a_group() {
+        let pieces = [piece(10, 1, 0); 5];
+        // The last fragment has 3 of the 90 columns of the first two.
+        let wide: Vec<usize> = (0..90).collect();
+        let columns = vec![
+            wide.clone(),
+            vec![200, 201],
+            wide,
+            vec![200, 201],
+            vec![7, 40, 80],
+        ];
+        let groups = plan(&pieces, &columns, 100, 0.1);
+        assert_eq!(group_of(&groups, 4), Some(&vec![0, 2, 4]));
+        assert_eq!(group_of(&groups, 1), Some(&vec![1, 3]));
     }
 
     #[test]

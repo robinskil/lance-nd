@@ -24,6 +24,7 @@
 
 #![warn(missing_docs)]
 
+mod alike;
 mod cast;
 mod encode;
 mod error;

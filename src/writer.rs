@@ -16,6 +16,7 @@ use nd_arrow_array::NdRecordBatch;
 use nd_arrow_array::extension::{GLOBAL_ATTRIBUTES_FIELD, is_global_attributes_field};
 use tokio::task::JoinHandle;
 
+use crate::alike::joins;
 use crate::cast::Casting;
 use crate::encode::{RowDecoder, encode_rows};
 use crate::error::{Error, Result};
@@ -38,8 +39,11 @@ use crate::write::{
 /// writes a page when a column buffer is full, so the writer holds about
 /// [`WriteOptions::write_buffer_bytes`] in memory per open file, not a full
 /// fragment. The writer holds the first rows of a file up to that size, and
-/// then opens the file with the columns of these rows. A row with other
-/// columns closes the file. The other columns of a row are absent. A file
+/// then opens the file with the columns of these rows. A row always joins
+/// a file that holds each of its columns, and its other columns are absent.
+/// A row with other columns closes the file. It joins the next file with
+/// the rows before it only when it shares at least half of the columns of
+/// both. A file
 /// closes when its rows reach [`WriteOptions::target_fragment_bytes`] in
 /// memory. Up to [`WriteOptions::write_parallelism`] closed files complete
 /// at the same time. Readers do not see the fragments.
@@ -379,15 +383,23 @@ impl NdWriter {
         Ok(())
     }
 
-    /// The index of the group for `batch`: the group that `batch` adds the
-    /// fewest new columns to. In row order, only the last group can fit.
+    /// The index of the group for `batch`: the group that `batch` can join,
+    /// see [`joins`], and that it adds the fewest new columns to. In row order, only
+    /// the last group can fit. With variable groups, an open file takes no
+    /// new columns: a new column closes a file, and rows with a rare
+    /// variable would close it again and again.
     fn group_for(&self, batch: &RecordBatch) -> Option<usize> {
-        let first = match self.options.group_variables {
+        let grouped = self.options.group_variables;
+        let first = match grouped {
             true => 0,
             false => self.groups.len().saturating_sub(1),
         };
         (first..self.groups.len())
-            .filter_map(|index| Some((self.groups[index].new_columns(batch)?, index)))
+            .filter_map(|index| {
+                let group = &self.groups[index];
+                let new = group.new_columns(batch)?;
+                (new == 0 || !grouped || group.file.is_none()).then_some((new, index))
+            })
             .min()
             .map(|(_, index)| index)
     }
@@ -564,7 +576,6 @@ impl NdWriter {
         tracing::debug!(bytes = file.bytes, "close a fragment file");
         // The next file of the group gets only the columns of its own rows.
         group.names.clear();
-        group.widest = 0;
         self.pending.push_back(file.stream.close());
         while self.pending.len() > self.options.write_parallelism.max(1) {
             self.wait_oldest().await?;
@@ -767,23 +778,10 @@ fn runs(rows: &[NdRecordBatch]) -> Vec<&[NdRecordBatch]> {
     runs
 }
 
-/// The most columns of a fragment, as a multiple of its widest batch. A
-/// fragment then holds at most this many absent values per value.
-const CLUSTER_WIDTH: usize = 4;
-
-/// The columns that a fragment can always hold, also with narrow batches.
-const CLUSTER_MIN_COLUMNS: usize = 64;
-
-/// The most columns of a fragment whose widest batch has `widest` columns.
-fn cluster_limit(widest: usize) -> usize {
-    (CLUSTER_WIDTH * widest).max(CLUSTER_MIN_COLUMNS)
-}
-
-/// Rows with similar variables, with the union of their columns.
+/// Rows with nearly the same variables, with the union of their columns.
 #[derive(Default)]
 struct Group {
     names: HashSet<String>,
-    widest: usize,
     /// The first rows of the next file, with their sizes in memory.
     staged: Vec<(RecordBatch, usize)>,
     staged_bytes: usize,
@@ -791,17 +789,15 @@ struct Group {
 }
 
 impl Group {
-    /// The columns of `batch` that the group lacks, or `None` when the
-    /// union then passes [`cluster_limit`].
+    /// The columns of `batch` that the group lacks, or `None` when `batch`
+    /// cannot join the group, see [`joins`]. A group without rows takes
+    /// each batch.
     fn new_columns(&self, batch: &RecordBatch) -> Option<usize> {
         let schema = batch.schema();
-        let new = schema
-            .fields()
-            .iter()
-            .filter(|field| !self.names.contains(field.name()))
-            .count();
-        let limit = cluster_limit(self.widest.max(batch.num_columns()));
-        (self.names.len() + new <= limit).then_some(new)
+        let lacks = |field: &&FieldRef| !self.names.contains(field.name());
+        let new = schema.fields().iter().filter(lacks).count();
+        let shared = batch.num_columns() - new;
+        (self.names.is_empty() || joins(shared, new, self.names.len())).then_some(new)
     }
 
     fn add_names(&mut self, batch: &RecordBatch) {
@@ -811,7 +807,6 @@ impl Group {
                 self.names.insert(field.name().clone());
             }
         }
-        self.widest = self.widest.max(batch.num_columns());
     }
 
     /// The size in memory of the rows that are not in a closed file.

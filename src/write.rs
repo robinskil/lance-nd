@@ -83,7 +83,9 @@ pub struct WriteOptions {
     /// this size before it writes pages, or more for a file of many columns.
     pub write_buffer_bytes: usize,
     /// [`crate::NdWriter`] keeps one open fragment file per group of rows
-    /// with similar variables, and closes a file when it reaches
+    /// with similar variables: rows that share at least half of their
+    /// variables, and rows whose variables a group holds. It closes a file
+    /// when it reaches
     /// `target_fragment_bytes`. The fragments are then full size and narrow,
     /// also when the rows of the groups alternate. The table does not keep
     /// the row order.

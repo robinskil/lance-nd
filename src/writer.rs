@@ -4,19 +4,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, RecordBatchIterator};
+use arrow::array::RecordBatch;
 use arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use futures::{FutureExt, Stream};
 use lance::Dataset;
-use lance::dataset::fragment::write::FragmentCreateBuilder;
+use lance::dataset::CommitBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
-use lance::dataset::{CommitBuilder, WriteMode as LanceWriteMode, WriteParams};
 use lance::table::format::Fragment;
 use lance_core::datatypes::Schema as LanceSchema;
-use lance_file::writer::FileWriterOptions;
 use nd_arrow_array::NdRecordBatch;
 use nd_arrow_array::extension::{GLOBAL_ATTRIBUTES_FIELD, is_global_attributes_field};
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::cast::Casting;
@@ -28,6 +25,7 @@ use crate::options::ColumnOptions;
 use crate::schema::{conform_batch, holds, merge_field};
 use crate::stats::{STATS_PREFIX, is_stats_name};
 use crate::store::{StorageOptions, open_dataset, store_params};
+use crate::stream::FragmentStream;
 use crate::widen::{commit_schema, promotions, widen_all};
 use crate::write::{
     FILE_VERSION, WriteMode, WriteOptions, next_group, prepare_batch, table_defaults,
@@ -520,37 +518,16 @@ impl NdWriter {
                 .collect(),
             metadata: lance.metadata.clone(),
         };
-        // Lance splits the buffer over the columns: keep a useful page size.
-        let buffer = (self.options.write_buffer_bytes as u64)
-            .max(positions.len() as u64 * MIN_COLUMN_BUFFER);
-        let params = WriteParams {
-            mode: LanceWriteMode::Append,
-            data_storage_version: Some(FILE_VERSION),
-            store_params: store_params(&self.options.storage_options),
-            file_writer_options: Some(FileWriterOptions {
-                data_cache_bytes: Some(buffer),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let uri = self.uri.clone();
-        let (sender, mut receiver) = mpsc::channel::<RecordBatch>(FILE_QUEUE);
-        let schema = present.clone();
-        let task = tokio::spawn(async move {
-            // Lance reads the batches on a thread that can block.
-            let batches = std::iter::from_fn(move || receiver.blocking_recv().map(Ok));
-            let reader = RecordBatchIterator::new(batches, schema);
-            let fragments = FragmentCreateBuilder::new(&uri)
-                .schema(&projected)
-                .write_params(&params)
-                .write_fragments(reader)
-                .await?;
-            Ok(fragments)
-        });
+        let stream = FragmentStream::open(
+            self.uri.clone(),
+            present.clone(),
+            projected,
+            store_params(&self.options.storage_options),
+            self.options.write_buffer_bytes,
+        );
         let group = &mut self.groups[index];
         group.file = Some(OpenFile {
-            sender,
-            task,
+            stream,
             memory: present.index_of(MEMORY_COLUMN).is_ok(),
             schema: present,
             bytes: 0,
@@ -574,16 +551,7 @@ impl NdWriter {
             conformed = add_memory(&conformed)?;
         }
         file.bytes += bytes;
-        if file.sender.send(conformed).await.is_ok() {
-            return Ok(());
-        }
-        // The file write stopped: its result holds the error.
-        let file = group.file.take().expect("an open file");
-        drop(file.sender);
-        file.task.await??;
-        Err(Error::InvalidArgument(
-            "a fragment write stopped before the end of its rows".to_string(),
-        ))
+        file.stream.send(conformed).await
     }
 
     /// Close the open file of the group at `index`. The file completes in
@@ -597,8 +565,7 @@ impl NdWriter {
         // The next file of the group gets only the columns of its own rows.
         group.names.clear();
         group.widest = 0;
-        drop(file.sender);
-        self.pending.push_back(file.task);
+        self.pending.push_back(file.stream.close());
         while self.pending.len() > self.options.write_parallelism.max(1) {
             self.wait_oldest().await?;
         }
@@ -767,8 +734,10 @@ impl NdWriter {
 impl Drop for NdWriter {
     /// Stop the fragment writes that run. Their rows are never committed.
     fn drop(&mut self) {
-        let open = self.groups.iter().filter_map(|group| group.file.as_ref());
-        for task in open.map(|file| &file.task).chain(&self.pending) {
+        for file in self.groups.iter().filter_map(|group| group.file.as_ref()) {
+            file.stream.abort();
+        }
+        for task in &self.pending {
             task.abort();
         }
     }
@@ -809,12 +778,6 @@ const CLUSTER_MIN_COLUMNS: usize = 64;
 fn cluster_limit(widest: usize) -> usize {
     (CLUSTER_WIDTH * widest).max(CLUSTER_MIN_COLUMNS)
 }
-
-/// The batches that wait in the queue of an open file.
-const FILE_QUEUE: usize = 2;
-
-/// The least bytes that Lance buffers per column of an open file.
-const MIN_COLUMN_BUFFER: u64 = 256 << 10;
 
 /// Rows with similar variables, with the union of their columns.
 #[derive(Default)]
@@ -857,10 +820,9 @@ impl Group {
     }
 }
 
-/// A fragment file that a task writes from a queue of batches.
+/// A fragment file that takes rows.
 struct OpenFile {
-    sender: mpsc::Sender<RecordBatch>,
-    task: JoinHandle<Result<Vec<Fragment>>>,
+    stream: FragmentStream,
     /// The columns of the file.
     schema: SchemaRef,
     /// `true` when the file has the memory column.

@@ -9,27 +9,24 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Array, AsArray, RecordBatch, RecordBatchIterator, UInt32Array};
-use arrow::compute::take_record_batch;
+use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::{Schema, SchemaRef, UInt64Type};
-use arrow::error::ArrowError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
-use lance::dataset::fragment::write::FragmentCreateBuilder;
+use lance::dataset::CommitBuilder;
 use lance::dataset::fragment::{FileFragment, FragReadConfig, FragmentReader};
 use lance::dataset::transaction::{Operation, RewriteGroup, Transaction};
 use lance::dataset::write::delete::DeleteBuilder;
-use lance::dataset::{CommitBuilder, WriteMode, WriteParams};
 use lance::deps::datafusion::logical_expr::Expr;
 use lance::table::format::{Fragment, Manifest};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::format::check_format;
 use crate::memory::{MEMORY_COLUMN, absent_bits, add_memory, row_memory};
-use crate::schema::{concat_conformed, fill_hidden_nulls};
-use crate::write::FILE_VERSION;
+use crate::schema::{conform_batch, fill_hidden_nulls};
+use crate::stream::FragmentStream;
 
 /// Delete the rows that match `predicate`, a Lance SQL filter.
 ///
@@ -89,19 +86,17 @@ pub struct CleanupStats {
 pub struct CompactOptions {
     /// The size of a fragment in memory that a compaction aims for. A
     /// fragment below half this size is merged with small fragments that
-    /// have similar variables. A
-    /// fragment above twice this size is split. A new fragment is written
-    /// from one batch of at most this size, so each group in rewrite holds
-    /// about twice this size in memory. The default is 128 MiB.
+    /// have similar variables. A fragment above twice this size is split.
+    /// The default is 128 MiB.
     pub target_fragment_bytes: u64,
     /// A fragment with at least this fraction of deleted rows is rewritten
     /// without them. The default is 0.1. A value above 1 never rewrites a
     /// fragment for its deleted rows.
     pub deleted_fraction: f32,
-    /// The memory that all groups in rewrite use together. Each group holds
-    /// about twice the target and one read step, so this sets how many
-    /// groups run at the same time, at most one per core. The default is
-    /// 4 GiB.
+    /// The memory that all groups in rewrite use together. Each group
+    /// streams its rows to a new fragment and holds about two read steps
+    /// and a write buffer, so this sets how many groups run at the same
+    /// time, at most one per core. The default is 4 GiB.
     pub memory_limit: u64,
 }
 
@@ -117,10 +112,7 @@ impl Default for CompactOptions {
 
 /// The number of groups that rewrite at the same time for `options`.
 fn parallel_groups(options: &CompactOptions) -> usize {
-    let target = options.target_fragment_bytes.max(1);
-    let group = target
-        .saturating_mul(2)
-        .saturating_add(READ_STEP_MEMORY as u64);
+    let group = (2 * READ_STEP_MEMORY + WRITE_BUFFER_MEMORY) as u64;
     let fit = (options.memory_limit / group).max(1);
     fit.min(get_num_compute_intensive_cpus() as u64) as usize
 }
@@ -133,8 +125,8 @@ fn parallel_groups(options: &CompactOptions) -> usize {
 /// column, or measured from its rows. Each group of
 /// fragments that need work becomes fragments of about the same size, near
 /// the target. A row is never split, so a row larger than the target is a
-/// fragment on its own. Each group holds one new fragment in memory at a
-/// time, and closes it when its rows reach the target. Groups rewrite in
+/// fragment on its own. Each group streams its rows to one new fragment at
+/// a time, and closes it when its rows reach the target. Groups rewrite in
 /// parallel within [`CompactOptions::memory_limit`]. Without work to do, the
 /// table keeps its version.
 #[tracing::instrument(skip_all, fields(uri = %dataset.uri()), err)]
@@ -455,6 +447,9 @@ fn needs_rewrite(p: &Piece, target: u64, deleted_fraction: f32) -> bool {
 /// a small step, so that they read in several steps.
 const READ_STEP_MEMORY: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 
+/// The memory that Lance buffers for the open fragment of a group.
+const WRITE_BUFFER_MEMORY: usize = 32 << 20;
+
 /// The most rows of one read step in a compaction. Each step pays a fixed
 /// cost for each column, so a table of many columns needs large steps.
 const MAX_STEP_ROWS: usize = 8192;
@@ -512,10 +507,11 @@ async fn rewrite(
     }
     union.sort_unstable();
     let lance_schema = project_positions(dataset.schema(), &union);
-    let writer = PartWriter {
+    let mut writer = PartWriter {
         dataset,
         arrow_schema: Arc::new(Schema::from(&lance_schema)),
         lance_schema,
+        stream: None,
     };
     let absent = absent_bits(&writer.arrow_schema)?;
 
@@ -531,7 +527,6 @@ async fn rewrite(
     let slack = part_bytes * 1e-9;
     let mut cuts = 1;
     let mut written = 0.0;
-    let mut pending: Vec<RecordBatch> = Vec::new();
     let mut pending_memory = 0;
     let mut new_fragments = Vec::new();
     // An old fragment above the cap becomes smaller fragments: that is work.
@@ -558,8 +553,6 @@ async fn rewrite(
                 batches.push(batch);
             }
             next = end;
-            // The parts keep the columns of the fragment. The write fills in
-            // the others once for each new fragment, not for each step.
             for mut batch in batches {
                 // The memory of the first rows of `batch` in the new fragment.
                 let sizes = row_memory(&batch);
@@ -584,10 +577,10 @@ async fn rewrite(
                         take /= 2;
                     }
                     let memory = memory_of_rows(first, take) as usize;
-                    let part = copy_rows(&batch, take)?;
+                    let part = batch.slice(0, take);
                     fragment_memory += memory;
-                    if !pending.is_empty() && (pending_memory + memory) as u64 > target {
-                        new_fragments.extend(writer.write(&std::mem::take(&mut pending)).await?);
+                    if pending_memory > 0 && (pending_memory + memory) as u64 > target {
+                        new_fragments.extend(writer.close().await?);
                         pending_memory = 0;
                         // The target ends this part, so the next part starts at its cut.
                         if cuts < count {
@@ -596,12 +589,12 @@ async fn rewrite(
                         }
                     }
                     pending_memory += memory;
-                    pending.push(part);
+                    writer.write(&part).await?;
                     written += row_bytes * take as f64;
                     batch = batch.slice(take, batch.num_rows() - take);
                     first += take;
                     if cuts < count && written + slack >= part_bytes * cuts as f64 {
-                        new_fragments.extend(writer.write(&std::mem::take(&mut pending)).await?);
+                        new_fragments.extend(writer.close().await?);
                         pending_memory = 0;
                         cuts += 1;
                     }
@@ -610,20 +603,13 @@ async fn rewrite(
         }
         split |= fragment_memory as u64 > target;
     }
-    new_fragments.extend(writer.write(&pending).await?);
+    new_fragments.extend(writer.close().await?);
     // Without fewer fragments, a next compaction would do the same work
     // again. Lance cleanup removes the unused files.
     if !forced && !split && new_fragments.len() >= fragments.len() {
         return Ok(None);
     }
     Ok(Some(new_fragments))
-}
-
-/// The first `rows` rows of `batch` as a copy. The read buffers of Lance
-/// are larger than their rows, so the copy takes less memory.
-fn copy_rows(batch: &RecordBatch, rows: usize) -> Result<RecordBatch> {
-    let indices = UInt32Array::from_iter_values(0..rows as u32);
-    Ok(take_record_batch(batch, &indices)?)
 }
 
 /// The bytes in memory of the rows of `fragment`, deleted rows too, from
@@ -736,18 +722,20 @@ async fn memory_column(
     Ok((sizes.len() == live as usize).then_some(sizes))
 }
 
-/// Writes rows as new fragments of one schema.
+/// Streams rows to new fragments of one schema.
 struct PartWriter<'a> {
     dataset: &'a Dataset,
     lance_schema: LanceSchema,
     arrow_schema: SchemaRef,
+    /// The write of the open fragment.
+    stream: Option<FragmentStream>,
 }
 
 impl PartWriter<'_> {
-    /// The rows of `parts` as one batch with the columns and the null rules
-    /// of the new fragments, and the memory column of each row.
-    fn conform(&self, parts: &[RecordBatch]) -> Result<RecordBatch> {
-        let batch = concat_conformed(&self.arrow_schema, parts)?;
+    /// `part` with the columns and the null rules of the new fragments,
+    /// and the memory column of each row.
+    fn conform(&self, part: &RecordBatch) -> Result<RecordBatch> {
+        let batch = conform_batch(part, &self.arrow_schema)?;
         let columns = self
             .arrow_schema
             .fields()
@@ -762,53 +750,41 @@ impl PartWriter<'_> {
         }
     }
 
-    /// `batches` as fragments: one fragment, or more when the rows do not
-    /// fit in one Arrow array.
-    async fn write(&self, batches: &[RecordBatch]) -> Result<Vec<Fragment>> {
-        let params = WriteParams {
-            mode: WriteMode::Append,
-            data_storage_version: Some(FILE_VERSION),
-            store_params: self.dataset.store_params().cloned(),
-            ..Default::default()
-        };
-        let concat = |part: &[RecordBatch]| self.conform(part);
-        let mut new_fragments = Vec::new();
-        // One batch per fragment: Lance 14 fails to read back a fragment of
-        // several batches when a struct column has nulls and large lists.
-        for batch in split_concat(batches, &concat)? {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let reader = RecordBatchIterator::new([Ok(batch)], self.arrow_schema.clone());
-            new_fragments.extend(
-                FragmentCreateBuilder::new(self.dataset.uri())
-                    .schema(&self.lance_schema)
-                    .write_params(&params)
-                    .write_fragments(reader)
-                    .await?,
-            );
+    /// Stream the rows of `part` to the open fragment. Opens a fragment
+    /// when none is open.
+    async fn write(&mut self, part: &RecordBatch) -> Result<()> {
+        if part.num_rows() == 0 {
+            return Ok(());
         }
-        Ok(new_fragments)
+        let batch = self.conform(part)?;
+        let stream = self.stream.get_or_insert_with(|| {
+            FragmentStream::open(
+                self.dataset.uri().to_string(),
+                self.arrow_schema.clone(),
+                self.lance_schema.clone(),
+                self.dataset.store_params().cloned(),
+                WRITE_BUFFER_MEMORY,
+            )
+        });
+        stream.send(batch).await
+    }
+
+    /// Close the open fragment and wait for it. Gives no fragment when
+    /// none is open.
+    async fn close(&mut self) -> Result<Vec<Fragment>> {
+        match self.stream.take() {
+            Some(stream) => stream.close().await?,
+            None => Ok(Vec::new()),
+        }
     }
 }
 
-/// `batches` joined by `concat` into as few batches as possible, in order.
-///
-/// A list or a string array holds at most `i32::MAX` values. When the join
-/// overflows that limit, each half of `batches` is joined on its own.
-fn split_concat(
-    batches: &[RecordBatch],
-    concat: &impl Fn(&[RecordBatch]) -> Result<RecordBatch>,
-) -> Result<Vec<RecordBatch>> {
-    match concat(batches) {
-        Ok(batch) => Ok(vec![batch]),
-        Err(Error::Arrow(ArrowError::OffsetOverflowError(_))) if batches.len() > 1 => {
-            let (first, second) = batches.split_at(batches.len() / 2);
-            let mut parts = split_concat(first, concat)?;
-            parts.extend(split_concat(second, concat)?);
-            Ok(parts)
+impl Drop for PartWriter<'_> {
+    /// Stop the write of an open fragment. Its rows are never committed.
+    fn drop(&mut self) {
+        if let Some(stream) = &self.stream {
+            stream.abort();
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -833,19 +809,6 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Int64Type};
 
     use super::*;
-
-    fn batch(id: i64) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![id]))]).unwrap()
-    }
-
-    fn ids(batch: &RecordBatch) -> Vec<i64> {
-        batch
-            .column(0)
-            .as_primitive::<Int64Type>()
-            .values()
-            .to_vec()
-    }
 
     fn piece(bytes: u64, rows: u64, deleted: u64) -> Piece {
         Piece {
@@ -1066,9 +1029,8 @@ mod tests {
         stats
     }
 
-    /// Lance 14 cannot read back some fragments of several batches when a
-    /// struct column has nulls and large lists. These row layouts with
-    /// absent variables and large lists check that compaction output reads.
+    /// A new fragment has several batches. These row layouts with absent
+    /// variables and large lists check that compaction output reads.
     #[tokio::test]
     async fn compaction_batch_layouts_read_back() {
         let big = 250_000;
@@ -1123,28 +1085,5 @@ mod tests {
         // A row above the step memory is a step on its own.
         assert_eq!(step_end(0, 2, Some(&[3 * half, 1])), 1);
         assert_eq!(step_end(3, 5, None), 4);
-    }
-
-    #[test]
-    fn concat_splits_on_offset_overflow() {
-        let batches: Vec<RecordBatch> = (0..5).map(batch).collect();
-        let schema = batches[0].schema();
-        // More than two batches overflow, as a large list column does.
-        let concat = |part: &[RecordBatch]| {
-            if part.len() > 2 {
-                return Err(ArrowError::OffsetOverflowError(part.len()).into());
-            }
-            Ok(arrow::compute::concat_batches(&schema, part)?)
-        };
-        let parts = split_concat(&batches, &concat).unwrap();
-        let parts: Vec<Vec<i64>> = parts.iter().map(ids).collect();
-        assert_eq!(parts, [vec![0, 1], vec![2], vec![3, 4]]);
-    }
-
-    #[test]
-    fn concat_keeps_other_errors() {
-        let batches: Vec<RecordBatch> = (0..2).map(batch).collect();
-        let concat = |_: &[RecordBatch]| Err(ArrowError::ComputeError("no".into()).into());
-        assert!(split_concat(&batches, &concat).is_err());
     }
 }

@@ -3,13 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::BooleanBufferBuilder;
 use arrow::array::{
-    Array, ArrayRef, AsArray, ListArray, RecordBatch, RecordBatchOptions, StructArray, make_array,
+    Array, ArrayRef, AsArray, ListArray, RecordBatch, RecordBatchOptions, StructArray,
     new_empty_array, new_null_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::compute::{concat, is_null, kernels::zip::zip};
+use arrow::compute::{is_null, kernels::zip::zip};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, SchemaRef};
 
 use crate::error::{Error, Result};
@@ -72,31 +71,6 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
     )?)
 }
 
-/// The rows of `batches` as one batch of `schema`. A column or a struct
-/// child that a batch lacks gets absent rows, as [`conform_batch`] gives
-/// them.
-pub fn concat_conformed(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch> {
-    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-    let names: Vec<ColumnNames> = batches.iter().map(ColumnNames::new).collect();
-    let columns = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            let parts: Vec<Part> = names
-                .iter()
-                .map(|names| (names.column(field.name()).cloned(), names.batch.num_rows()))
-                .collect();
-            concat_parts(field, &parts)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    Ok(RecordBatch::try_new_with_options(
-        schema.clone(),
-        columns,
-        &options,
-    )?)
-}
-
 /// The columns of a batch by name. A lookup in the schema is linear, which
 /// is slow for a table of many columns.
 struct ColumnNames<'a> {
@@ -119,77 +93,6 @@ impl<'a> ColumnNames<'a> {
     fn column(&self, name: &str) -> Option<&'a ArrayRef> {
         self.index.get(name).map(|&i| self.batch.column(i))
     }
-}
-
-/// The array of one batch, or `None` when the batch lacks it, and the rows.
-type Part = (Option<ArrayRef>, usize);
-
-/// One array of `field` from `parts`. A struct is built child by child, so
-/// a batch with few of many children costs little.
-fn concat_parts(field: &Field, parts: &[Part]) -> Result<ArrayRef> {
-    if parts.iter().all(|(array, _)| array.is_none()) {
-        return absent(field, parts.iter().map(|(_, rows)| rows).sum());
-    }
-    if let DataType::Struct(children) = field.data_type()
-        && !children.is_empty()
-    {
-        let columns = children
-            .iter()
-            .map(|child| {
-                let child_parts: Vec<Part> = parts
-                    .iter()
-                    .map(|(array, rows)| {
-                        let column = array
-                            .as_ref()
-                            .and_then(|array| array.as_struct().column_by_name(child.name()));
-                        (column.cloned(), *rows)
-                    })
-                    .collect();
-                concat_parts(child, &child_parts)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut validity = BooleanBufferBuilder::new(parts.iter().map(|(_, rows)| rows).sum());
-        for (array, rows) in parts {
-            match array {
-                Some(array) => match array.logical_nulls() {
-                    Some(nulls) => validity.append_buffer(nulls.inner()),
-                    None => validity.append_n(*rows, true),
-                },
-                // As `absent`: a nullable struct is null, else valid.
-                None => validity.append_n(*rows, !field.is_nullable()),
-            }
-        }
-        let nulls = NullBuffer::new(validity.finish());
-        let nulls = (nulls.null_count() > 0).then_some(nulls);
-        return Ok(Arc::new(StructArray::try_new(
-            children.clone(),
-            columns,
-            nulls,
-        )?));
-    }
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(parts.len());
-    let mut missing = 0;
-    for (array, rows) in parts {
-        match array {
-            Some(array) => {
-                // One absent array for each run of batches without the field.
-                if missing > 0 {
-                    arrays.push(absent(field, missing)?);
-                    missing = 0;
-                }
-                arrays.push(conform(array, field)?);
-            }
-            None => missing += rows,
-        }
-    }
-    if missing > 0 || arrays.is_empty() {
-        arrays.push(absent(field, missing)?);
-    }
-    let arrays: Vec<&dyn Array> = arrays.iter().map(|array| array.as_ref()).collect();
-    Ok(match arrays.as_slice() {
-        [one] => make_array(one.to_data()),
-        _ => concat(&arrays)?,
-    })
 }
 
 /// `true` when `staged` holds each value of `new`. A struct of `new` can

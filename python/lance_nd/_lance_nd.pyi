@@ -171,9 +171,9 @@ class Table:
         """Merge small fragments, split large fragments and remove deleted datasets.
 
         The target is ``target_fragment_bytes`` in memory (default 128 MiB),
-        with the offsets and validity bits of each column. A new
-        fragment is written from one batch, so each group of fragments holds
-        about twice the target in memory.
+        with the offsets and validity bits of each column. Each group of
+        fragments streams its rows to a new fragment, so it holds only a
+        read step and a write buffer in memory.
         A fragment below half the target is merged with small fragments that
         have similar variables, from anywhere in the table. The new fragments
         thus hold few columns, and the datasets do not keep their order.

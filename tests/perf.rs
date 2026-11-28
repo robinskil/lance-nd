@@ -361,6 +361,41 @@ async fn writer_memory_against_files() {
     memory_run(env("LANCE_ND_TARGET_MB", 128)).await;
 }
 
+/// Compact one fragment per row, of rows of 3 variables of `grid` x `grid`
+/// values each. On macOS, read the peak memory with `/usr/bin/time -l`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "performance check, run in release mode with --ignored"]
+async fn compact_memory_of_large_rows() {
+    let files = env("LANCE_ND_FILES", 200);
+    let grid = env("LANCE_ND_GRID", 1000);
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance");
+    let options = WriteOptions {
+        target_fragment_bytes: 1,
+        ..Default::default()
+    };
+    let mut writer = NdWriter::create(uri.to_str().unwrap(), &options)
+        .await
+        .unwrap();
+    for index in 0..files {
+        writer
+            .write(stream::iter([Ok(row(&[0, 1, 2], grid, false, index))]))
+            .await
+            .unwrap();
+    }
+    let mut dataset = writer.finish().await.unwrap();
+    let before = dataset.get_fragments().len();
+    let start = Instant::now();
+    lance_nd::compact(&mut dataset, &lance_nd::CompactOptions::default())
+        .await
+        .unwrap();
+    println!(
+        "compact large rows: {before} fragments to {} in {:.1} s",
+        dataset.get_fragments().len(),
+        secs(start.elapsed())
+    );
+}
+
 /// Rows of 3 variables of `grid` x `grid` values each. On macOS, read the
 /// peak memory with `/usr/bin/time -l`.
 #[tokio::test(flavor = "multi_thread")]

@@ -36,6 +36,7 @@ mod scan;
 mod schema;
 mod stats;
 mod store;
+mod stream;
 mod versions;
 mod widen;
 mod write;

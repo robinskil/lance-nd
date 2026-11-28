@@ -70,23 +70,27 @@ pub struct WriteOptions {
     /// another commit changes the table first, `finish` fails and commits
     /// nothing. A commit between that check and the final commit is lost.
     pub defer_promotion: bool,
-    /// [`crate::NdWriter`] buffers rows until they have this many bytes in
-    /// memory, then writes them as Lance fragments, each from one batch. A
-    /// write holds about twice this size in memory. The fragments are
-    /// smaller on disk, as Lance compresses them. A row is never split.
-    /// [`write()`] ignores it.
+    /// [`crate::NdWriter`] closes a fragment file when its rows reach this
+    /// many bytes in memory. The fragments are smaller on disk, as Lance
+    /// compresses them. A row is never split. [`write()`] ignores it.
     pub target_fragment_bytes: usize,
-    /// The most fragments that [`crate::NdWriter`] writes at the same time.
+    /// The most closed fragment files that [`crate::NdWriter`] completes at
+    /// the same time.
     pub write_parallelism: usize,
-    /// [`crate::NdWriter`] buffers each group of rows with similar variables
-    /// apart, and writes a group when it reaches `target_fragment_bytes`.
-    /// The fragments are then full size and narrow, also when the rows of
-    /// the groups alternate. The table does not keep the row order.
+    /// The bytes in memory that [`crate::NdWriter`] holds per open fragment
+    /// file. The writer holds the first rows of a file up to this size, and
+    /// the file then gets the columns of these rows. Lance buffers about
+    /// this size before it writes pages, or more for a file of many columns.
+    pub write_buffer_bytes: usize,
+    /// [`crate::NdWriter`] keeps one open fragment file per group of rows
+    /// with similar variables, and closes a file when it reaches
+    /// `target_fragment_bytes`. The fragments are then full size and narrow,
+    /// also when the rows of the groups alternate. The table does not keep
+    /// the row order.
     pub group_variables: bool,
-    /// The most bytes in memory of the rows in all buffers. Above it,
-    /// [`crate::NdWriter`] writes its largest group. Keep it well above
-    /// `target_fragment_bytes`, else the groups are written small.
-    pub group_memory_bytes: usize,
+    /// The most variable groups that [`crate::NdWriter`] keeps at the same
+    /// time. Above it, the writer closes its largest group.
+    pub max_open_groups: usize,
     /// Lance storage options, for example the credentials of an object
     /// store, see [`crate::StorageOptions`]. [`append()`] uses the options of its
     /// table when this is empty.
@@ -106,8 +110,9 @@ impl Default for WriteOptions {
             defer_promotion: false,
             target_fragment_bytes: 128 << 20,
             write_parallelism: 4,
+            write_buffer_bytes: 32 << 20,
             group_variables: false,
-            group_memory_bytes: 1 << 30,
+            max_open_groups: 16,
             storage_options: StorageOptions::new(),
         }
     }

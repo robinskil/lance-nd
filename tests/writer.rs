@@ -974,10 +974,103 @@ async fn without_variable_groups_runs_split_the_fragments() {
 async fn variable_groups_write_the_largest_group_above_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let options = WriteOptions {
-        group_memory_bytes: 1,
+        max_open_groups: 1,
         ..grouped()
     };
     let dataset = write_one_by_one(&uri(&dir), cycled_rows(), &options).await;
-    assert_eq!(dataset.get_fragments().len(), 80);
+    // A group of 4 sets is written when the next group starts.
+    assert_eq!(dataset.get_fragments().len(), 20);
     assert_eq!(dataset.count_rows(None).await.unwrap(), 80);
+}
+
+/// A row with `sst`, and with a Float32 variable `psal` of `values` values
+/// when `values` is not 0.
+fn sst_psal(values: usize, title: &str) -> NdRecordBatch {
+    let mut fields = vec![Field::new("sst", DataType::Float64, true)];
+    let mut arrays = vec![
+        NdArrowArray::try_new(
+            Arc::new(Float64Array::from(vec![1.0])),
+            Dimensions::try_new([("time", 1)]).unwrap(),
+        )
+        .unwrap(),
+    ];
+    if values > 0 {
+        fields.push(Field::new("psal", DataType::Float32, true));
+        arrays.push(
+            NdArrowArray::try_new(
+                Arc::new(Float32Array::from_iter_values(
+                    (0..values).map(|i| i as f32),
+                )),
+                Dimensions::try_new([("depth", values)]).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    NdRecordBatch::try_new_inferred(Arc::new(Schema::new(fields)), arrays)
+        .unwrap()
+        .with_attributes(Attributes::new().with("title", title))
+}
+
+/// Options that open a fragment file at the first row.
+fn streamed() -> WriteOptions {
+    WriteOptions {
+        write_buffer_bytes: 1,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_file_streams_rows_with_absent_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    // Large rows, a row without `psal`, then small rows: several pages.
+    let values = [vec![250_000; 9], vec![0], vec![30_000; 7]].concat();
+    let batches: Vec<NdRecordBatch> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &values)| sst_psal(values, &format!("r{i}")))
+        .collect();
+    let dataset = write_one_by_one(&uri(&dir), batches.clone(), &streamed()).await;
+    assert_eq!(dataset.get_fragments().len(), 1);
+    let read = read_all(&dataset).await;
+    assert_eq!(read.len(), batches.len());
+    for (row, want) in read.iter().zip(&batches) {
+        assert_eq!(row.schema(), want.schema());
+        assert_eq!(row.columns(), want.columns());
+        assert_eq!(row.attributes(), want.attributes());
+    }
+}
+
+#[tokio::test]
+async fn a_new_variable_closes_the_open_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let batches = vec![
+        sst_psal(0, "a"),
+        sst_psal(0, "b"),
+        sst_psal(10, "c"),
+        sst_psal(0, "d"),
+    ];
+    let dataset = write_one_by_one(&uri(&dir), batches.clone(), &streamed()).await;
+    // The file of `a` and `b` has no `psal` column. The next file has it.
+    let rows: Vec<Option<usize>> = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().physical_rows)
+        .collect();
+    assert_eq!(rows, [Some(2), Some(2)]);
+    let read = read_all(&dataset).await;
+    assert_eq!(read.len(), batches.len());
+    for (row, want) in read.iter().zip(&batches) {
+        assert_eq!(row.columns(), want.columns());
+        assert_eq!(row.attributes(), want.attributes());
+    }
+}
+
+#[tokio::test]
+async fn the_first_rows_of_a_file_give_it_their_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let batches = vec![sst_psal(0, "a"), sst_psal(10, "b"), sst_psal(0, "c")];
+    // The default buffer holds all rows, so one file has both variables.
+    let dataset = write_one_by_one(&uri(&dir), batches, &WriteOptions::default()).await;
+    assert_eq!(dataset.get_fragments().len(), 1);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
 }

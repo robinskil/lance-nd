@@ -42,7 +42,7 @@ class Writer:
         storage_options: dict[str, str] | None = None,
         defer_promotion: bool = False,
         group_variables: bool = False,
-        group_memory_bytes: int | None = None,
+        max_open_groups: int | None = None,
     ) -> Writer:
         """A writer for a new table. ``mode`` is "create" or "overwrite".
 
@@ -53,10 +53,10 @@ class Writer:
         ``defer_promotion`` delays its widenings to ``finish()``, see
         ``lance_nd.create``.
 
-        ``group_variables`` buffers each group of datasets with similar
-        variables apart, so the fragments are full size and narrow. The
-        table then does not keep the row order. ``group_memory_bytes``
-        (default 1 GiB) limits the memory of all groups.
+        ``group_variables`` keeps one open file per group of datasets with
+        similar variables, so the fragments are full size and narrow. The
+        table then does not keep the row order. ``max_open_groups``
+        (default 16) limits the groups.
         """
 
     @staticmethod
@@ -69,7 +69,7 @@ class Writer:
         storage_options: dict[str, str] | None = None,
         defer_promotion: bool = False,
         group_variables: bool = False,
-        group_memory_bytes: int | None = None,
+        max_open_groups: int | None = None,
     ) -> Writer:
         """A writer that appends to an existing table, see ``create``."""
 

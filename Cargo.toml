@@ -26,7 +26,7 @@ lance-core = { git = "https://github.com/lance-format/lance", tag = "v15.1.0-bet
 lance-file = { git = "https://github.com/lance-format/lance", tag = "v15.1.0-beta.2" }
 nd-arrow-array = { version = "0.6", default-features = false, features = ["arrow-59"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 
 [dev-dependencies]

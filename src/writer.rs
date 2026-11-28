@@ -5,16 +5,18 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchIterator};
-use arrow::datatypes::{FieldRef, Schema};
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
+use arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use futures::{FutureExt, Stream};
 use lance::Dataset;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, WriteMode as LanceWriteMode, WriteParams};
 use lance::table::format::Fragment;
 use lance_core::datatypes::Schema as LanceSchema;
+use lance_file::writer::FileWriterOptions;
 use nd_arrow_array::NdRecordBatch;
 use nd_arrow_array::extension::{GLOBAL_ATTRIBUTES_FIELD, is_global_attributes_field};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::cast::Casting;
@@ -23,7 +25,7 @@ use crate::error::{Error, Result};
 use crate::format::check_format;
 use crate::memory::{MEMORY_COLUMN, add_memory, memory_sum};
 use crate::options::ColumnOptions;
-use crate::schema::{concat_conformed, holds, merge_field};
+use crate::schema::{conform_batch, holds, merge_field};
 use crate::stats::{STATS_PREFIX, is_stats_name};
 use crate::store::{StorageOptions, open_dataset, store_params};
 use crate::widen::{commit_schema, promotions, widen_all};
@@ -34,18 +36,21 @@ use crate::write::{
 
 /// A writer that makes all its rows visible in one commit.
 ///
-/// [`NdWriter::write`] buffers rows. When the buffer reaches
-/// [`WriteOptions::target_fragment_bytes`] in memory, a Tokio task writes it
-/// as Lance fragments: one per run of rows with similar variables, each with
-/// only the columns of its rows. Each fragment is written from one batch, so
-/// a write holds about twice the target in memory. Up to [`WriteOptions::write_parallelism`] tasks run at the
-/// same time. Readers do not see the fragments.
+/// [`NdWriter::write`] streams rows to an open Lance fragment file. Lance
+/// writes a page when a column buffer is full, so the writer holds about
+/// [`WriteOptions::write_buffer_bytes`] in memory per open file, not a full
+/// fragment. The writer holds the first rows of a file up to that size, and
+/// then opens the file with the columns of these rows. A row with other
+/// columns closes the file. The other columns of a row are absent. A file
+/// closes when its rows reach [`WriteOptions::target_fragment_bytes`] in
+/// memory. Up to [`WriteOptions::write_parallelism`] closed files complete
+/// at the same time. Readers do not see the fragments.
 /// [`NdWriter::finish`] writes the rest and commits all of them in one new
 /// table version, in the order of the rows. With
-/// [`WriteOptions::group_variables`], the writer buffers each group of rows
-/// with similar variables apart, so the fragments are full size and narrow,
-/// but the table does not keep the row order. The writer must run on a
-/// Tokio runtime.
+/// [`WriteOptions::group_variables`], the writer keeps one open file per
+/// group of rows with similar variables, so the fragments are full size and
+/// narrow, but the table does not keep the row order. The writer must run
+/// on a Tokio runtime.
 ///
 /// An append writer adds new fields to the table before it writes the first
 /// fragment with them, so readers can see new empty columns before
@@ -76,10 +81,12 @@ pub struct NdWriter {
     schema: Option<(Schema, LanceSchema)>,
     /// The position of each top-level field of `schema`, by name.
     index: HashMap<String, usize>,
-    /// Rows for the next fragment writes: one buffer, or one per variable
-    /// group with [`WriteOptions::group_variables`].
-    buffers: Vec<Buffer>,
-    /// Fragment writes that run, in the order of their rows.
+    /// Rows with similar variables and their open file: one group, or one
+    /// per variable group with [`WriteOptions::group_variables`].
+    groups: Vec<Group>,
+    /// A count of the changes of the staged schema.
+    generation: u64,
+    /// Closed files that complete, in the order of their rows.
     pending: VecDeque<JoinHandle<Result<Vec<Fragment>>>>,
     fragments: Vec<Fragment>,
     /// The error of a failed fragment write. `finish` then fails too.
@@ -118,7 +125,8 @@ impl NdWriter {
             options: options.clone(),
             schema: None,
             index: HashMap::new(),
-            buffers: Vec::new(),
+            groups: Vec::new(),
+            generation: 0,
             pending: VecDeque::new(),
             fragments: Vec::new(),
             failed: None,
@@ -148,7 +156,8 @@ impl NdWriter {
             options: options.clone(),
             schema: Some(schema),
             index,
-            buffers: Vec::new(),
+            groups: Vec::new(),
+            generation: 0,
             pending: VecDeque::new(),
             fragments: Vec::new(),
             failed: None,
@@ -209,6 +218,7 @@ impl NdWriter {
 
     /// Set the staged schema and its index.
     fn set_schema(&mut self, arrow: Schema, lance: LanceSchema) {
+        self.generation += 1;
         self.index = name_index(&arrow);
         self.schema = Some((arrow, lance));
     }
@@ -290,8 +300,9 @@ impl NdWriter {
                 );
                 self.detached = true;
             }
-            let staged =
-                !(self.buffers.is_empty() && self.pending.is_empty() && self.fragments.is_empty());
+            let staged = self.groups.iter().any(|group| group.bytes() > 0)
+                || !self.pending.is_empty()
+                || !self.fragments.is_empty();
             if staged || self.base.is_none() {
                 self.commit().await?;
             }
@@ -307,56 +318,103 @@ impl NdWriter {
         self.fail_on(result)
     }
 
-    /// Grow the staged schema with `batches`, then buffer them. A full
-    /// buffer becomes fragments.
+    /// Grow the staged schema with `batches`, then stream them to their
+    /// files.
     ///
     /// A schema conflict changes nothing, so it only rejects `batches`. A
     /// failed fragment write makes the writer fail.
     async fn push(&mut self, batches: Vec<RecordBatch>) -> Result<()> {
         self.grow(&batches)?;
         for batch in batches {
-            let bytes = memory_sum(&batch) as usize;
-            let index = self.buffer_for(&batch);
-            let buffer = &mut self.buffers[index];
-            buffer.push(batch, bytes);
-            if buffer.bytes >= self.options.target_fragment_bytes {
-                let result = self.flush(index).boxed().await;
-                self.fail_on(result)?;
-            }
-            // Too many rows in all groups: write the largest group.
-            while self.options.group_variables
-                && self
-                    .buffers
-                    .iter()
-                    .map(|buffer| buffer.bytes)
-                    .sum::<usize>()
-                    > self.options.group_memory_bytes
-            {
-                let largest = (0..self.buffers.len())
-                    .max_by_key(|&index| self.buffers[index].bytes)
-                    .expect("a buffer");
-                let result = self.flush(largest).boxed().await;
-                self.fail_on(result)?;
-            }
+            let result = self.add(batch).boxed().await;
+            self.fail_on(result)?;
         }
         Ok(())
     }
 
-    /// The index of the buffer for `batch`. With variable groups, this is
-    /// the group that `batch` adds the fewest new columns to, or a new group.
-    fn buffer_for(&mut self, batch: &RecordBatch) -> usize {
-        let fitting = if self.options.group_variables {
-            (0..self.buffers.len())
-                .filter_map(|index| Some((self.buffers[index].new_columns(batch)?, index)))
-                .min()
-                .map(|(_, index)| index)
-        } else {
-            self.buffers.len().checked_sub(1)
+    /// Stream `batch` to the file of its group.
+    async fn add(&mut self, batch: RecordBatch) -> Result<()> {
+        let bytes = memory_sum(&batch) as usize;
+        let index = match self.group_for(&batch) {
+            Some(index) => index,
+            None => {
+                // In row order, the rows of the last group come first.
+                while !self.options.group_variables && !self.groups.is_empty() {
+                    self.flush(0).await?;
+                }
+                self.groups.push(Group::default());
+                self.groups.len() - 1
+            }
         };
-        fitting.unwrap_or_else(|| {
-            self.buffers.push(Buffer::default());
-            self.buffers.len() - 1
-        })
+        // An open file has a fixed schema: new columns need a new file.
+        if self.groups[index].file.is_some()
+            && (self.groups[index].new_columns(&batch) != Some(0) || self.stale(index))
+        {
+            self.close(index).await?;
+        }
+        let target = self.options.target_fragment_bytes;
+        let group = &mut self.groups[index];
+        group.add_names(&batch);
+        if group.file.is_some() {
+            self.send(index, batch, bytes).await?;
+        } else {
+            group.staged.push((batch, bytes));
+            group.staged_bytes += bytes;
+            if group.staged_bytes >= self.options.write_buffer_bytes.min(target) {
+                self.open(index).await?;
+            }
+        }
+        if self.groups[index]
+            .file
+            .as_ref()
+            .is_some_and(|file| file.bytes >= target)
+        {
+            self.close(index).await?;
+        }
+        // Too many groups: write the largest group.
+        while self.groups.len() > self.options.max_open_groups.max(1) {
+            let largest = (0..self.groups.len())
+                .max_by_key(|&index| self.groups[index].bytes())
+                .expect("a group");
+            self.flush(largest).await?;
+        }
+        Ok(())
+    }
+
+    /// The index of the group for `batch`: the group that `batch` adds the
+    /// fewest new columns to. In row order, only the last group can fit.
+    fn group_for(&self, batch: &RecordBatch) -> Option<usize> {
+        let first = match self.options.group_variables {
+            true => 0,
+            false => self.groups.len().saturating_sub(1),
+        };
+        (first..self.groups.len())
+            .filter_map(|index| Some((self.groups[index].new_columns(batch)?, index)))
+            .min()
+            .map(|(_, index)| index)
+    }
+
+    /// `true` when the open file of the group at `index` has a field that
+    /// differs from the staged schema, for example a struct with a new child.
+    fn stale(&mut self, index: usize) -> bool {
+        let Some(file) = self.groups[index].file.as_mut() else {
+            return false;
+        };
+        let Some((arrow, _)) = self.schema.as_ref() else {
+            return false;
+        };
+        if file.generation == self.generation {
+            return false;
+        }
+        let same = file.schema.fields().iter().all(|field| {
+            self.index
+                .get(field.name())
+                .is_some_and(|&position| arrow.fields()[position] == *field)
+        });
+        if same {
+            file.generation = self.generation;
+        }
+        !same
     }
 
     /// Add the fields of `batches` that the staged schema lacks. The time is
@@ -437,91 +495,138 @@ impl NdWriter {
                 .insert(field.name().clone(), first_added + offset);
         }
         self.schema = Some((arrow, lance));
+        self.generation += 1;
         Ok(())
     }
 
-    /// Start a fragment write of the buffer at `index`, and remove it. Wait
-    /// for the oldest write when too many run.
-    #[tracing::instrument(level = "debug", skip_all, fields(rows = self.buffers[index].batches.len(), bytes = self.buffers[index].bytes))]
-    async fn flush(&mut self, index: usize) -> Result<()> {
+    /// Open a fragment file for the group at `index`, with the columns of
+    /// the group, and stream the staged rows of the group to it.
+    #[tracing::instrument(level = "debug", skip_all, fields(columns = self.groups[index].names.len()))]
+    async fn open(&mut self, index: usize) -> Result<()> {
         self.evolve().await?;
-        let batches = self.buffers.remove(index).batches;
-        // One fragment per cluster of similar rows, each with only the
-        // columns of its rows: the other columns read as null.
-        let mut writes = Vec::new();
-        for cluster in clusters(batches) {
-            let positions = self.positions(&cluster)?;
-            let (arrow, lance) = self.schema.as_ref().expect("a buffered row has a schema");
-            let fields: Vec<FieldRef> = positions
+        let positions = self.positions(&self.groups[index].names)?;
+        let (arrow, lance) = self.schema.as_ref().expect("a staged row has a schema");
+        let fields: Vec<FieldRef> = positions
+            .iter()
+            .map(|&position| arrow.fields()[position].clone())
+            .collect();
+        let present = Arc::new(Schema::new_with_metadata(fields, arrow.metadata().clone()));
+        // A struct keeps all its children: Lance 11 cannot read a
+        // fragment whose struct has fewer children than the table.
+        let projected = LanceSchema {
+            fields: positions
                 .iter()
-                .map(|&position| arrow.fields()[position].clone())
-                .collect();
-            let present = Arc::new(Schema::new_with_metadata(fields, arrow.metadata().clone()));
-            // A struct keeps all its children: Lance 11 cannot read a
-            // fragment whose struct has fewer children than the table.
-            let projected = LanceSchema {
-                fields: positions
-                    .iter()
-                    .map(|&position| lance.fields[position].clone())
-                    .collect(),
-                metadata: lance.metadata.clone(),
-            };
-            // One batch per fragment: Lance 14 fails to read back a fragment of
-            // several batches when a struct column has nulls and large lists.
-            let mut batch = concat_conformed(&present, &cluster)?;
-            // The size of each row with the null columns of this fragment.
-            if present.index_of(MEMORY_COLUMN).is_ok() {
-                batch = add_memory(&batch)?;
-            }
-            writes.push((batch, present, projected));
-        }
-        let uri = self.uri.clone();
-        let store_params = store_params(&self.options.storage_options);
-        let parallelism = self.options.write_parallelism.max(1);
-        let task = tokio::spawn(async move {
-            let params = WriteParams {
-                mode: LanceWriteMode::Append,
-                data_storage_version: Some(FILE_VERSION),
-                store_params,
+                .map(|&position| lance.fields[position].clone())
+                .collect(),
+            metadata: lance.metadata.clone(),
+        };
+        // Lance splits the buffer over the columns: keep a useful page size.
+        let buffer = (self.options.write_buffer_bytes as u64)
+            .max(positions.len() as u64 * MIN_COLUMN_BUFFER);
+        let params = WriteParams {
+            mode: LanceWriteMode::Append,
+            data_storage_version: Some(FILE_VERSION),
+            store_params: store_params(&self.options.storage_options),
+            file_writer_options: Some(FileWriterOptions {
+                data_cache_bytes: Some(buffer),
                 ..Default::default()
-            };
-            let written: Vec<Vec<Fragment>> = stream::iter(writes)
-                .map(|(batch, present, projected)| {
-                    let (uri, params) = (uri.clone(), params.clone());
-                    async move {
-                        let reader = RecordBatchIterator::new([Ok(batch)], present);
-                        FragmentCreateBuilder::new(&uri)
-                            .schema(&projected)
-                            .write_params(&params)
-                            .write_fragments(reader)
-                            .await
-                    }
-                })
-                .buffered(parallelism)
-                .try_collect()
+            }),
+            ..Default::default()
+        };
+        let uri = self.uri.clone();
+        let (sender, mut receiver) = mpsc::channel::<RecordBatch>(FILE_QUEUE);
+        let schema = present.clone();
+        let task = tokio::spawn(async move {
+            // Lance reads the batches on a thread that can block.
+            let batches = std::iter::from_fn(move || receiver.blocking_recv().map(Ok));
+            let reader = RecordBatchIterator::new(batches, schema);
+            let fragments = FragmentCreateBuilder::new(&uri)
+                .schema(&projected)
+                .write_params(&params)
+                .write_fragments(reader)
                 .await?;
-            Ok(written.into_iter().flatten().collect())
+            Ok(fragments)
         });
-        self.pending.push_back(task);
+        let group = &mut self.groups[index];
+        group.file = Some(OpenFile {
+            sender,
+            task,
+            memory: present.index_of(MEMORY_COLUMN).is_ok(),
+            schema: present,
+            bytes: 0,
+            generation: self.generation,
+        });
+        group.staged_bytes = 0;
+        for (batch, bytes) in std::mem::take(&mut group.staged) {
+            self.send(index, batch, bytes).await?;
+        }
+        Ok(())
+    }
+
+    /// Stream `batch` to the open file of the group at `index`. Waits when
+    /// the file write is slower than the rows.
+    async fn send(&mut self, index: usize, batch: RecordBatch, bytes: usize) -> Result<()> {
+        let group = &mut self.groups[index];
+        let file = group.file.as_mut().expect("an open file");
+        let mut conformed = conform_batch(&batch, &file.schema)?;
+        // The size of each row with the absent columns of this file.
+        if file.memory {
+            conformed = add_memory(&conformed)?;
+        }
+        file.bytes += bytes;
+        if file.sender.send(conformed).await.is_ok() {
+            return Ok(());
+        }
+        // The file write stopped: its result holds the error.
+        let file = group.file.take().expect("an open file");
+        drop(file.sender);
+        file.task.await??;
+        Err(Error::InvalidArgument(
+            "a fragment write stopped before the end of its rows".to_string(),
+        ))
+    }
+
+    /// Close the open file of the group at `index`. The file completes in
+    /// the background. Wait for the oldest file when too many complete.
+    async fn close(&mut self, index: usize) -> Result<()> {
+        let group = &mut self.groups[index];
+        let Some(file) = group.file.take() else {
+            return Ok(());
+        };
+        tracing::debug!(bytes = file.bytes, "close a fragment file");
+        // The next file of the group gets only the columns of its own rows.
+        group.names.clear();
+        group.widest = 0;
+        drop(file.sender);
+        self.pending.push_back(file.task);
         while self.pending.len() > self.options.write_parallelism.max(1) {
             self.wait_oldest().await?;
         }
         Ok(())
     }
 
-    /// The positions in the staged schema of the columns of `batches`, in
-    /// the order of the staged schema.
-    fn positions(&self, batches: &[RecordBatch]) -> Result<Vec<usize>> {
-        let mut positions = HashSet::new();
-        for batch in batches {
-            for field in batch.schema().fields() {
-                let position = self.index.get(field.name()).ok_or_else(|| {
-                    Error::InvalidTable(format!("no staged field '{}'", field.name()))
-                })?;
-                positions.insert(*position);
-            }
+    /// Write all rows of the group at `index` and remove the group.
+    async fn flush(&mut self, index: usize) -> Result<()> {
+        if self.groups[index].file.is_none() && !self.groups[index].staged.is_empty() {
+            self.open(index).await?;
         }
-        let mut positions: Vec<usize> = positions.into_iter().collect();
+        self.close(index).await?;
+        self.groups.remove(index);
+        Ok(())
+    }
+
+    /// The positions in the staged schema of the columns `names`, in the
+    /// order of the staged schema.
+    fn positions(&self, names: &HashSet<String>) -> Result<Vec<usize>> {
+        let mut positions = names
+            .iter()
+            .map(|name| {
+                self.index
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| Error::InvalidTable(format!("no staged field '{name}'")))
+            })
+            .collect::<Result<Vec<usize>>>()?;
         positions.sort_unstable();
         Ok(positions)
     }
@@ -590,7 +695,7 @@ impl NdWriter {
     /// Commit the staged rows. The writer then appends to the new version.
     #[tracing::instrument(level = "debug", skip_all, fields(uri = %self.uri))]
     async fn commit(&mut self) -> Result<Dataset> {
-        while !self.buffers.is_empty() {
+        while !self.groups.is_empty() {
             self.flush(0).boxed().await?;
         }
         while !self.pending.is_empty() {
@@ -662,7 +767,8 @@ impl NdWriter {
 impl Drop for NdWriter {
     /// Stop the fragment writes that run. Their rows are never committed.
     fn drop(&mut self) {
-        for task in &self.pending {
+        let open = self.groups.iter().filter_map(|group| group.file.as_ref());
+        for task in open.map(|file| &file.task).chain(&self.pending) {
             task.abort();
         }
     }
@@ -704,18 +810,25 @@ fn cluster_limit(widest: usize) -> usize {
     (CLUSTER_WIDTH * widest).max(CLUSTER_MIN_COLUMNS)
 }
 
-/// Rows for one fragment write, with the union of their columns.
+/// The batches that wait in the queue of an open file.
+const FILE_QUEUE: usize = 2;
+
+/// The least bytes that Lance buffers per column of an open file.
+const MIN_COLUMN_BUFFER: u64 = 256 << 10;
+
+/// Rows with similar variables, with the union of their columns.
 #[derive(Default)]
-struct Buffer {
-    batches: Vec<RecordBatch>,
-    /// The size in memory of `batches`.
-    bytes: usize,
+struct Group {
     names: HashSet<String>,
     widest: usize,
+    /// The first rows of the next file, with their sizes in memory.
+    staged: Vec<(RecordBatch, usize)>,
+    staged_bytes: usize,
+    file: Option<OpenFile>,
 }
 
-impl Buffer {
-    /// The columns of `batch` that the buffer lacks, or `None` when the
+impl Group {
+    /// The columns of `batch` that the group lacks, or `None` when the
     /// union then passes [`cluster_limit`].
     fn new_columns(&self, batch: &RecordBatch) -> Option<usize> {
         let schema = batch.schema();
@@ -728,7 +841,7 @@ impl Buffer {
         (self.names.len() + new <= limit).then_some(new)
     }
 
-    fn push(&mut self, batch: RecordBatch, bytes: usize) {
+    fn add_names(&mut self, batch: &RecordBatch) {
         let schema = batch.schema();
         for field in schema.fields() {
             if !self.names.contains(field.name()) {
@@ -736,35 +849,26 @@ impl Buffer {
             }
         }
         self.widest = self.widest.max(batch.num_columns());
-        self.bytes += bytes;
-        self.batches.push(batch);
+    }
+
+    /// The size in memory of the rows that are not in a closed file.
+    fn bytes(&self) -> usize {
+        self.staged_bytes + self.file.as_ref().map_or(0, |file| file.bytes)
     }
 }
 
-/// `batches` split into runs of consecutive batches whose union of columns
-/// stays at most [`CLUSTER_WIDTH`] times their widest batch, in order.
-fn clusters(batches: Vec<RecordBatch>) -> Vec<Vec<RecordBatch>> {
-    let mut clusters: Vec<Vec<RecordBatch>> = Vec::new();
-    let mut names: HashSet<String> = HashSet::new();
-    let mut widest = 0;
-    for batch in batches {
-        let schema = batch.schema();
-        let new = schema
-            .fields()
-            .iter()
-            .filter(|field| !names.contains(field.name()))
-            .count();
-        let limit = cluster_limit(widest.max(batch.num_columns()));
-        if clusters.is_empty() || names.len() + new > limit {
-            clusters.push(Vec::new());
-            names.clear();
-            widest = 0;
-        }
-        names.extend(schema.fields().iter().map(|field| field.name().clone()));
-        widest = widest.max(batch.num_columns());
-        clusters.last_mut().expect("a cluster").push(batch);
-    }
-    clusters
+/// A fragment file that a task writes from a queue of batches.
+struct OpenFile {
+    sender: mpsc::Sender<RecordBatch>,
+    task: JoinHandle<Result<Vec<Fragment>>>,
+    /// The columns of the file.
+    schema: SchemaRef,
+    /// `true` when the file has the memory column.
+    memory: bool,
+    /// The size in memory of the rows in the file.
+    bytes: usize,
+    /// The generation of the staged schema that `schema` agrees with.
+    generation: u64,
 }
 
 /// `batch` with a nullable `__global_attrs__` field, as [`crate::encode_rows`]

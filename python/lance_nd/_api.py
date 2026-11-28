@@ -196,7 +196,7 @@ def create(
     storage_options: dict[str, str] | None = None,
     defer_promotion: bool = False,
     group_variables: bool = False,
-    group_memory_bytes: int | None = None,
+    max_open_groups: int | None = None,
 ) -> Writer:
     """A writer for a new table. ``mode`` is "create" or "overwrite".
 
@@ -225,17 +225,17 @@ def create(
     ``aws_region`` or ``aws_endpoint``. An empty value uses the defaults of
     the environment.
 
-    The writer buffers datasets until they have ``target_fragment_bytes``
-    (default 128 MiB) in memory, then writes them as Lance fragments, each
-    from one batch. A write holds about twice this size in memory.
-    ``write_parallelism`` (default 4) fragments are written at the same time.
+    The writer streams datasets to an open Lance fragment file, so it holds
+    only a small buffer in memory. It closes the file when its datasets
+    reach ``target_fragment_bytes`` (default 128 MiB) in memory.
+    ``write_parallelism`` (default 4) closed files complete at the same time.
 
-    ``group_variables`` buffers each group of datasets with similar
-    variables apart, and writes a group when it reaches the target. The
+    ``group_variables`` keeps one open file per group of datasets with
+    similar variables, and closes a file when it reaches the target. The
     fragments are then full size and narrow, also when the groups alternate.
-    The table does not keep the order of the datasets. ``group_memory_bytes``
-    (default 1 GiB) limits the memory of all groups. Above it, the writer
-    writes its largest group.
+    The table does not keep the order of the datasets. ``max_open_groups``
+    (default 16) limits the groups. Above it, the writer closes its largest
+    group.
     """
     native = _lance_nd.Writer.create(
         uri,
@@ -249,7 +249,7 @@ def create(
         storage_options,
         defer_promotion,
         group_variables,
-        group_memory_bytes,
+        max_open_groups,
     )
     if defer_promotion:
         warnings.warn(_DEFER_WARNING, stacklevel=2)
@@ -265,7 +265,7 @@ def append(
     storage_options: dict[str, str] | None = None,
     defer_promotion: bool = False,
     group_variables: bool = False,
-    group_memory_bytes: int | None = None,
+    max_open_groups: int | None = None,
 ) -> Writer:
     """A writer that appends to an existing table. See :func:`create` for
     the fragment options, ``casting``, ``storage_options``,
@@ -279,7 +279,7 @@ def append(
         storage_options,
         defer_promotion,
         group_variables,
-        group_memory_bytes,
+        max_open_groups,
     )
     if defer_promotion:
         warnings.warn(_DEFER_WARNING, stacklevel=2)

@@ -159,13 +159,13 @@ def test_fragment_options(table_uri):
 
 
 def test_variable_groups(table_uri):
-    with lance_nd.create(table_uri, group_variables=True, group_memory_bytes=1) as writer:
+    with lance_nd.create(table_uri, group_variables=True, max_open_groups=1) as writer:
         for title in "abc":
             writer.write(dataset(title))
     with lance_nd.append(table_uri, group_variables=True) as writer:
         writer.write([dataset("d"), dataset("e")])
     table = lance_nd.open(table_uri)
-    assert table.num_fragments == 4
+    assert table.num_fragments == 2
     assert table.count_rows() == 5
 
 

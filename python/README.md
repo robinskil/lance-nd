@@ -68,7 +68,7 @@ table.widen("sst", pa.float64())
 
 # Merge fragments with similar variables. Fast for sparse, wide tables.
 # The rows do not keep their order.
-table.compact(cluster=True)
+table.compact()
 ```
 
 ## Command line

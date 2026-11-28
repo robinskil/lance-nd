@@ -6,7 +6,6 @@
 //! until [`cleanup_old_versions`] removes them.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,7 +88,8 @@ pub struct CleanupStats {
 #[derive(Debug, Clone)]
 pub struct CompactOptions {
     /// The size of a fragment in memory that a compaction aims for. A
-    /// fragment below half this size is merged with its small neighbors. A
+    /// fragment below half this size is merged with small fragments that
+    /// have similar variables. A
     /// fragment above twice this size is split. A new fragment is written
     /// from one batch of at most this size, so each group in rewrite holds
     /// about twice this size in memory. The default is 128 MiB.
@@ -98,11 +98,6 @@ pub struct CompactOptions {
     /// without them. The default is 0.1. A value above 1 never rewrites a
     /// fragment for its deleted rows.
     pub deleted_fraction: f32,
-    /// Merge fragments with similar variables from anywhere in the table,
-    /// not only neighbors. The new fragments then hold few columns, which
-    /// keeps reads and compactions of tables with many variables fast. The
-    /// rows do not keep their order. The default is `false`.
-    pub cluster: bool,
     /// The memory that all groups in rewrite use together. Each group holds
     /// about twice the target and one read step, so this sets how many
     /// groups run at the same time, at most one per core. The default is
@@ -115,7 +110,6 @@ impl Default for CompactOptions {
         Self {
             target_fragment_bytes: 128 << 20,
             deleted_fraction: 0.1,
-            cluster: false,
             memory_limit: 4 << 30,
         }
     }
@@ -132,10 +126,11 @@ fn parallel_groups(options: &CompactOptions) -> usize {
 }
 
 /// Merge small fragments, split large fragments and remove deleted rows.
-/// Keeps the row order, except with [`CompactOptions::cluster`].
+/// Small fragments with similar variables merge from anywhere in the table,
+/// so the new fragments hold few columns. The rows do not keep their order.
 ///
 /// The plan uses the size of each fragment in memory, from the memory
-/// column, or measured from its rows. Each run of neighboring
+/// column, or measured from its rows. Each group of
 /// fragments that need work becomes fragments of about the same size, near
 /// the target. A row is never split, so a row larger than the target is a
 /// fragment on its own. Each group holds one new fragment in memory at a
@@ -184,14 +179,7 @@ pub async fn compact(dataset: &mut Dataset, options: &CompactOptions) -> Result<
             piece.bytes = memory;
         }
     }
-    let tasks: Vec<Vec<usize>> = if options.cluster {
-        cluster_plan(&pieces, &columns, target, options.deleted_fraction)
-    } else {
-        plan(&pieces, target, options.deleted_fraction)
-            .into_iter()
-            .map(|range| range.collect())
-            .collect()
-    };
+    let tasks = plan(&pieces, &columns, target, options.deleted_fraction);
     let mut metrics = CompactionStats::default();
     let read_version = dataset.version().version;
     let mut groups = Vec::with_capacity(tasks.len());
@@ -323,55 +311,27 @@ async fn piece_of(dataset: &Dataset, fragment: &Fragment) -> Result<Piece> {
     })
 }
 
-/// The runs of neighboring fragments to rewrite, as index ranges.
-///
-/// A fragment needs work when it is below half of `target`, above twice
-/// `target` with more than one row, or has at least `deleted_fraction` of
-/// its rows deleted. A run of one small fragment alone has nothing to
-/// merge with, so it stays.
-fn plan(pieces: &[Piece], target: u64, deleted_fraction: f32) -> Vec<Range<usize>> {
-    let small = |p: &Piece| p.bytes < target / 2;
-    let rewrite = |p: &Piece| needs_rewrite(p, target, deleted_fraction);
-    let marked = |p: &Piece| small(p) || rewrite(p);
-    let mut tasks = Vec::new();
-    let mut start = 0;
-    while start < pieces.len() {
-        if !marked(&pieces[start]) {
-            start += 1;
-            continue;
-        }
-        let mut end = start;
-        while end < pieces.len() && marked(&pieces[end]) {
-            end += 1;
-        }
-        if end - start > 1 || rewrite(&pieces[start]) {
-            tasks.push(start..end);
-        }
-        start = end;
-    }
-    tasks
-}
-
-/// The most columns of a merged fragment in cluster mode, as a multiple of
+/// The most columns of a merged fragment, as a multiple of
 /// its widest old fragment.
 const CLUSTER_WIDTH: usize = 4;
 
-/// The columns that a merged fragment can always hold in cluster mode.
+/// The columns that a merged fragment can always hold.
 const CLUSTER_MIN_COLUMNS: usize = 256;
 
 /// The number of hashes in the similarity key of a fragment.
 const SIGNATURE_HASHES: u64 = 4;
 
-/// The groups of fragments to rewrite in cluster mode, as indexes.
+/// The groups of fragments to rewrite, as indexes.
 ///
-/// The fragments that need work, as [`plan`] marks them, are sorted by a
-/// MinHash signature of their columns, so that fragments with similar
-/// variables come next to each other. Then each run of sorted fragments
-/// becomes a group while its union of columns stays below
-/// [`CLUSTER_WIDTH`] times its widest fragment, or [`CLUSTER_MIN_COLUMNS`],
-/// and its live bytes stay below `target`. A group of one fragment that
-/// needs no rewrite of its own stays.
-fn cluster_plan(
+/// A fragment needs work when it is below half of `target`, above twice
+/// `target` with more than one row, or has at least `deleted_fraction` of
+/// its rows deleted. These fragments are sorted by a MinHash signature of
+/// their columns, so that fragments with similar variables come next to
+/// each other. Then each run of sorted fragments becomes a group while its
+/// union of columns stays below [`CLUSTER_WIDTH`] times its widest fragment,
+/// or [`CLUSTER_MIN_COLUMNS`], and its live bytes stay below `target`. A
+/// group of one fragment that needs no rewrite of its own stays.
+fn plan(
     pieces: &[Piece],
     columns: &[Vec<usize>],
     target: u64,
@@ -895,8 +855,13 @@ mod tests {
         }
     }
 
+    /// The same columns for each of `count` fragments.
+    fn same(count: usize) -> Vec<Vec<usize>> {
+        vec![vec![0, 1]; count]
+    }
+
     #[test]
-    fn plan_merges_small_neighbors_and_keeps_others() {
+    fn plan_merges_small_fragments_and_keeps_others() {
         let pieces = [
             piece(10, 1, 0),
             piece(20, 2, 0),
@@ -906,28 +871,33 @@ mod tests {
             piece(10, 1, 0),
             piece(10, 1, 0),
         ];
-        assert_eq!(plan(&pieces, 100, 0.1), [0..2, 5..7]);
+        // The small fragments merge, also when they are not neighbors.
+        assert_eq!(plan(&pieces, &same(7), 100, 0.1), [vec![0, 1, 3, 5, 6]]);
     }
 
     #[test]
     fn plan_skips_a_lone_small_fragment() {
         let pieces = [piece(100, 5, 0), piece(10, 1, 0), piece(100, 5, 0)];
-        assert!(plan(&pieces, 100, 0.1).is_empty());
+        assert!(plan(&pieces, &same(3), 100, 0.1).is_empty());
+    }
+
+    #[test]
+    fn plan_closes_a_group_at_the_target() {
+        let pieces = [piece(40, 1, 0); 5];
+        assert_eq!(plan(&pieces, &same(5), 100, 0.1), [vec![0, 1], vec![2, 3]]);
     }
 
     #[test]
     fn plan_splits_a_large_fragment_of_several_rows() {
         let pieces = [piece(100, 5, 0), piece(500, 5, 0), piece(500, 1, 0)];
-        let tasks = plan(&pieces, 100, 0.1);
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0], 1..2);
+        assert_eq!(plan(&pieces, &same(3), 100, 0.1), [vec![1]]);
     }
 
     #[test]
     fn plan_rewrites_deleted_rows() {
         let pieces = [piece(100, 10, 1), piece(100, 10, 0), piece(100, 10, 5)];
-        assert_eq!(plan(&pieces, 100, 0.1), [0..1, 2..3]);
-        assert!(plan(&pieces, 100, 1.5).is_empty());
+        assert_eq!(plan(&pieces, &same(3), 100, 0.1), [vec![0], vec![2]]);
+        assert!(plan(&pieces, &same(3), 100, 1.5).is_empty());
     }
 
     #[test]
@@ -1063,10 +1033,18 @@ mod tests {
         assert_eq!(dataset.get_fragments().len(), 2);
 
         let stats = compact(&mut dataset, &small_target()).await.unwrap();
-        assert_eq!(stats.fragments_removed, 2);
+        // The small fragment has no small fragment to merge with, so it stays.
+        assert_eq!(stats.fragments_removed, 1);
         // A fragment of 10 MB is above twice the target: 3 parts.
+        assert_eq!(dataset.get_fragments().len(), 4);
+        let mut ids = read_ids(&dataset).await;
+        ids.sort_unstable();
+        assert_eq!(ids, (0..11).collect::<Vec<_>>());
+
+        // The last part is small now: it merges with the small fragment.
+        let stats = compact(&mut dataset, &small_target()).await.unwrap();
+        assert_eq!(stats.fragments_removed, 2);
         assert_eq!(dataset.get_fragments().len(), 3);
-        assert_eq!(read_ids(&dataset).await, (0..11).collect::<Vec<_>>());
 
         let version = dataset.version().version;
         compact(&mut dataset, &small_target()).await.unwrap();

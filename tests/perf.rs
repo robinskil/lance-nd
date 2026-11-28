@@ -126,58 +126,47 @@ fn sparse_rows(width: usize) -> Vec<lance_nd::Result<NdRecordBatch>> {
         .collect()
 }
 
-/// Compact a sparse table with `width` variables, in order and in cluster
-/// mode, and time a read of one row with its own variables after it.
+/// Compact a sparse table with `width` variables, and time a read of one
+/// row with its own variables after it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "performance check, run in release mode with --ignored"]
 async fn compact_time_against_width() {
     println!("compact: a sparse table, 20 variables per row, 1 row per fragment group");
     println!(
-        "{:>8} {:>10} {:>18} {:>18} {:>12}",
-        "width", "fragments", "ordered s / frags", "cluster s / frags", "read row s"
+        "{:>8} {:>10} {:>18} {:>12}",
+        "width", "fragments", "compact s / frags", "read row s"
     );
     for width in widths() {
-        let mut results = Vec::new();
-        let mut read = 0.0;
-        let mut before = 0;
-        for cluster in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let uri = dir.path().join("t.lance");
-            let mut writer = NdWriter::create(uri.to_str().unwrap(), &WriteOptions::default())
-                .await
-                .unwrap();
-            writer
-                .write(stream::iter(sparse_rows(width)))
-                .await
-                .unwrap();
-            let mut dataset = writer.finish().await.unwrap();
-            before = dataset.get_fragments().len();
-            let options = lance_nd::CompactOptions {
-                cluster,
-                ..Default::default()
-            };
-            let start = Instant::now();
-            lance_nd::compact(&mut dataset, &options).await.unwrap();
-            results.push((secs(start.elapsed()), dataset.get_fragments().len()));
-            if cluster {
-                let target = width / 40;
-                let own: Vec<String> = (target * 20..target * 20 + 20).map(name).collect();
-                let own: Vec<&str> = own.iter().map(String::as_str).collect();
-                let start = Instant::now();
-                let rows: Vec<NdRecordBatch> = lance_nd::scan(&dataset)
-                    .filter(format!("__global_attrs__.id = 'file{target}'"))
-                    .project(&own)
-                    .try_collect()
-                    .await
-                    .unwrap();
-                assert_eq!(rows.len(), 1);
-                read = secs(start.elapsed());
-            }
-        }
-        println!(
-            "{width:>8} {before:>10} {:>10.3} {:>7} {:>10.3} {:>7} {read:>12.3}",
-            results[0].0, results[0].1, results[1].0, results[1].1
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance");
+        let mut writer = NdWriter::create(uri.to_str().unwrap(), &WriteOptions::default())
+            .await
+            .unwrap();
+        writer
+            .write(stream::iter(sparse_rows(width)))
+            .await
+            .unwrap();
+        let mut dataset = writer.finish().await.unwrap();
+        let before = dataset.get_fragments().len();
+        let start = Instant::now();
+        lance_nd::compact(&mut dataset, &lance_nd::CompactOptions::default())
+            .await
+            .unwrap();
+        let compact = secs(start.elapsed());
+        let after = dataset.get_fragments().len();
+        let target = width / 40;
+        let own: Vec<String> = (target * 20..target * 20 + 20).map(name).collect();
+        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        let start = Instant::now();
+        let rows: Vec<NdRecordBatch> = lance_nd::scan(&dataset)
+            .filter(format!("__global_attrs__.id = 'file{target}'"))
+            .project(&own)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let read = secs(start.elapsed());
+        println!("{width:>8} {before:>10} {compact:>10.3} {after:>7} {read:>12.3}");
     }
 }
 
@@ -366,6 +355,12 @@ async fn memory_run(target_mb: usize) {
     println!("after drop {:.0} MB resident", resident_mb() - before);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "performance check, run in release mode with --ignored"]
+async fn writer_memory_against_files() {
+    memory_run(env("LANCE_ND_TARGET_MB", 128)).await;
+}
+
 /// Rows of 3 variables of `grid` x `grid` values each. On macOS, read the
 /// peak memory with `/usr/bin/time -l`.
 #[tokio::test(flavor = "multi_thread")]
@@ -397,12 +392,6 @@ async fn writer_memory_of_large_rows() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "performance check, run in release mode with --ignored"]
-async fn writer_memory_against_files() {
-    memory_run(env("LANCE_ND_TARGET_MB", 128)).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "performance check, run in release mode with --ignored"]
 async fn writer_memory_with_small_fragments() {
     memory_run(8).await;
 }
@@ -424,10 +413,10 @@ fn file_ids(index: usize, kinds: usize, per_file: usize, variables: usize) -> Ve
     ids.into_iter().collect()
 }
 
-/// Write `files` files one by one, then compact in `cluster` mode or not.
+/// Write `files` files one by one, then compact.
 /// Gives the write time, the fragments, the compaction time, the fragments
 /// after it, and the time of a read of the variables of the first file.
-async fn grouped_run(group: bool, cluster: bool, kinds: usize) -> [f64; 5] {
+async fn grouped_run(group: bool, kinds: usize) -> [f64; 5] {
     let files = env("LANCE_ND_FILES", 3000);
     let per_file = env("LANCE_ND_PER_FILE", 20);
     let variables = env("LANCE_ND_VARIABLES", 2000);
@@ -455,7 +444,6 @@ async fn grouped_run(group: bool, cluster: bool, kinds: usize) -> [f64; 5] {
     let written = dataset.get_fragments().len();
     let compact_options = lance_nd::CompactOptions {
         target_fragment_bytes: options.target_fragment_bytes as u64,
-        cluster,
         ..Default::default()
     };
     let start = Instant::now();
@@ -480,7 +468,7 @@ async fn grouped_run(group: bool, cluster: bool, kinds: usize) -> [f64; 5] {
     [write, written as f64, compact, compacted as f64, read]
 }
 
-/// Compare plain writes with variable groups, then each compaction mode.
+/// Compare plain writes with variable groups, then a compaction.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "performance check, run in release mode with --ignored"]
 async fn grouped_write_and_compact() {
@@ -491,18 +479,14 @@ async fn grouped_write_and_compact() {
             _ => println!("files of {kinds} kinds in a mixed order"),
         }
         println!(
-            "{:>8} {:>8} {:>9} {:>6} {:>10} {:>6} {:>8}",
-            "groups", "compact", "write s", "frags", "compact s", "frags", "read s"
+            "{:>8} {:>9} {:>6} {:>10} {:>6} {:>8}",
+            "groups", "write s", "frags", "compact s", "frags", "read s"
         );
         for group in [false, true] {
-            for cluster in [false, true] {
-                let [write, written, compact, compacted, read] =
-                    grouped_run(group, cluster, kinds).await;
-                let mode = if cluster { "cluster" } else { "ordered" };
-                println!(
-                    "{group:>8} {mode:>8} {write:>9.2} {written:>6} {compact:>10.2} {compacted:>6} {read:>8.3}"
-                );
-            }
+            let [write, written, compact, compacted, read] = grouped_run(group, kinds).await;
+            println!(
+                "{group:>8} {write:>9.2} {written:>6} {compact:>10.2} {compacted:>6} {read:>8.3}"
+            );
         }
     }
 }

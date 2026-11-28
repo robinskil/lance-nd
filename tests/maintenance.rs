@@ -344,7 +344,7 @@ fn fragment_columns(dataset: &Dataset) -> Vec<std::collections::HashSet<String>>
 }
 
 #[tokio::test]
-async fn cluster_mode_merges_similar_fragments_from_anywhere() {
+async fn compact_merges_similar_fragments_from_anywhere() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().join("table.lance").to_str().unwrap().to_string();
     let options = WriteOptions {
@@ -360,10 +360,7 @@ async fn cluster_mode_merges_similar_fragments_from_anywhere() {
     assert_eq!(dataset.get_fragments().len(), 12);
     let mut expected: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
 
-    let options = CompactOptions {
-        cluster: true,
-        ..Default::default()
-    };
+    let options = CompactOptions::default();
     let metrics = compact(&mut dataset, &options).await.unwrap();
     assert_eq!(metrics.fragments_removed, 12);
     let fragments = fragment_columns(&dataset);
@@ -394,16 +391,13 @@ async fn cluster_mode_merges_similar_fragments_from_anywhere() {
 }
 
 #[tokio::test]
-async fn cluster_mode_removes_deleted_rows() {
+async fn compact_removes_deleted_rows_of_wide_fragments() {
     let dir = tempfile::tempdir().unwrap();
     let mut dataset = table(&dir, 6, false).await;
     delete(&mut dataset, "__global_attrs__.id = 'r2'")
         .await
         .unwrap();
-    let options = CompactOptions {
-        cluster: true,
-        ..Default::default()
-    };
+    let options = CompactOptions::default();
     compact(&mut dataset, &options).await.unwrap();
     let mut found = ids(&dataset).await;
     found.sort_unstable();

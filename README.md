@@ -142,14 +142,14 @@ compresses them. Each row stores its size in memory in the
 column `__stats__memory`, so a compaction plans without reading the data.
 Tables stay the same format, and lance-nd 0.2 and 0.3 ignore the column.
 
-For a table with many variables, where each row has only some of them, use
-the cluster mode of compaction (`CompactOptions::cluster`). It merges
-fragments with similar variables from anywhere in the table, so fragments
-stay narrow and compaction stays fast. It does not keep the row order.
+A compaction merges small fragments with similar variables from anywhere in
+the table. For a table with many variables, where each row has only some of
+them, the fragments thus stay narrow and compaction stays fast. A compaction
+does not keep the row order.
 
 A writer can do the same at write time with `WriteOptions::group_variables`
-(`group_variables=True` in Python). It buffers each group of rows with
-similar variables apart, and writes a group when it reaches
-`target_fragment_bytes`. `group_memory_bytes` (default 1 GiB) limits the
-memory of all groups. Above it, the writer writes its largest group. The
-table then does not keep the row order.
+(`group_variables=True` in Python). It keeps one open fragment file per
+group of rows with similar variables, and closes a file when it reaches
+`target_fragment_bytes`. `max_open_groups` (default 16) limits the groups.
+Above it, the writer closes its largest group. The table then does not keep
+the row order.

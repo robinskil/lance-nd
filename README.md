@@ -138,27 +138,36 @@ format 1, and sets a table to format 2 when it adds or rewrites rows. lance-nd
 0.4 and older use Lance 14, which cannot read each fragment of format 2, so
 they reject a table of format 2.
 
-From lance-nd 0.4, `target_fragment_bytes` is a size in memory, for writes
-and compactions. A writer streams rows to an open fragment file and closes
-the file at this size, so it holds only `write_buffer_bytes` (default 32 MiB)
-per open file in memory. A compaction streams its rows the same way. The
-fragments are smaller on disk, as Lance
-compresses them. Each row stores its size in memory in the
-column `__stats__memory`, so a compaction plans without reading the data.
-Tables stay the same format, and lance-nd 0.2 and 0.3 ignore the column.
+A writer and a compaction put members in groups by one rule. A member is a
+row for a writer and a set of small fragments for a compaction:
 
-A compaction merges small fragments from anywhere in the table, but only
-fragments with the same or nearly the same variables. A fragment always
-joins a group that holds each of its variables. A fragment with other
-variables joins a group only when it shares at least half of the variables of
-both. A fragment without a group to join stays as it is. A writer groups
-rows by the same rule. For a table with many variables,
-where each row has only some of them, the fragments thus stay narrow and
-compaction stays fast. A compaction does not keep the row order.
+1. A group has the variables of all its members.
+2. A member joins the narrowest group that holds each of its variables.
+3. Else it joins the group that it shares the most variables with, when the
+   two have at most `max_group_variables` (default 64) variables together.
+4. Else it starts a new group.
 
-A writer can do the same at write time with `WriteOptions::group_variables`
-(`group_variables=True` in Python). It keeps one open fragment file per
-group of rows with similar variables, and closes a file when it reaches
-`target_fragment_bytes`. `max_open_groups` (default 16) limits the groups.
-Above it, the writer closes its largest group. The table then does not keep
-the row order.
+The global attributes and the stats columns do not count as variables.
+
+A writer streams each row to the open fragment of its group. A fragment
+that gets new variables (rule 3) or new attribute keys gets a new data file
+for them, with nulls for its earlier rows. A fragment has at most 8 data files. A writer
+keeps up to `max_open_groups` (default 16) fragments open, and above it
+closes its largest fragment. The table thus does not keep the row order.
+Set `max_open_groups` to 1 to keep the row order. A fragment closes when
+its rows reach `target_fragment_bytes` (default 128 MiB) in memory. The
+fragments are smaller on disk, as Lance compresses them.
+
+A compaction plans with the fragment list only: the variables and the size
+on disk of each fragment. It reads no data for the plan. A fragment is small
+when its live rows are below `small_fragment_bytes` on disk (default
+64 MiB). Deleted rows do not count. The small fragments with the same
+variables are one member. The fragments of each group stream to new
+fragments of `target_fragment_bytes` on disk, with one data file each and
+without their deleted rows. A fragment without a fragment to merge with
+stays as it is. A compaction does not keep the row order.
+
+Each path is a stream. A writer holds about 32 MiB of rows from your stream
+and `write_buffer_bytes` (default 32 MiB) per open fragment. A compaction reads each fragment in
+steps of about 64 MiB on disk. A widen reads each fragment in the batches of
+Lance.

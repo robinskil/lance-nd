@@ -120,13 +120,6 @@ Rules:
    stats columns out of the nd record batches.
 8. A writer adds stats to each row when the table has the key. Only the
    create or the overwrite of a table sets the key.
-9. Each table can have the column `__stats__memory` (`UInt64`, nullable),
-   also without the key. It holds the bytes in memory of each row in the
-   Arrow batch of its fragment: the values, and the offsets and validity
-   bits of each column, also of the null columns of the fragment. A writer
-   and a compaction size fragments by this value. A null row has no known
-   size, as an older writer leaves it. A compaction then reads the rows of
-   the fragment, measures them and writes the value.
 
 The separator is `:`, because Lance does not allow `.` in a top-level
 name. The variable is the part after the first `:`, so a variable name can

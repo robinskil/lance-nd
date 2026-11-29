@@ -11,6 +11,14 @@ use lance_nd::{
 };
 use nd_arrow_array::{Attributes, Dimensions, NdArrowArray, NdRecordBatch};
 
+/// Options that keep the row order: one open fragment at a time.
+fn ordered() -> WriteOptions {
+    WriteOptions {
+        max_open_groups: 1,
+        ..Default::default()
+    }
+}
+
 fn dims(spec: &[(&str, usize)]) -> Dimensions {
     Dimensions::try_new(spec.iter().copied()).unwrap()
 }
@@ -153,7 +161,7 @@ async fn stream_round_trip() {
     let dataset = write(
         &uri(&dir),
         rows(vec![a.clone(), b.clone(), c.clone()]),
-        &WriteOptions::default(),
+        &ordered(),
     )
     .await
     .unwrap();
@@ -183,7 +191,7 @@ async fn many_datasets_with_varying_variables() {
     let expected: Vec<NdRecordBatch> = (0..500).map(varied).collect();
     let options = WriteOptions {
         max_rows_per_group: 64,
-        ..Default::default()
+        ..ordered()
     };
     let dataset = write(&uri(&dir), rows(expected.clone()), &options)
         .await
@@ -227,13 +235,9 @@ async fn many_datasets_with_varying_variables() {
 async fn append_extends_the_schema() {
     let dir = tempfile::tempdir().unwrap();
     let first = stations(vec![1013.0, 1009.5]);
-    let mut dataset = write(
-        &uri(&dir),
-        rows(vec![first.clone()]),
-        &WriteOptions::default(),
-    )
-    .await
-    .unwrap();
+    let mut dataset = write(&uri(&dir), rows(vec![first.clone()]), &ordered())
+        .await
+        .unwrap();
     let version = dataset.version().version;
 
     // A new attribute key, new variables and new global attributes.
@@ -257,7 +261,7 @@ async fn append_extends_the_schema() {
     append(
         &mut dataset,
         rows(vec![second.clone(), third.clone()]),
-        &WriteOptions::default(),
+        &ordered(),
     )
     .await
     .unwrap();
@@ -267,7 +271,7 @@ async fn append_extends_the_schema() {
     let fourth = stations(vec![990.0]);
     let options = WriteOptions {
         mode: WriteMode::Append,
-        ..Default::default()
+        ..ordered()
     };
     write(&uri(&dir), rows(vec![fourth.clone()]), &options)
         .await
@@ -285,13 +289,9 @@ async fn append_extends_the_schema() {
 #[tokio::test]
 async fn append_rejects_a_type_change() {
     let dir = tempfile::tempdir().unwrap();
-    let mut dataset = write(
-        &uri(&dir),
-        rows(vec![stations(vec![1.0])]),
-        &WriteOptions::default(),
-    )
-    .await
-    .unwrap();
+    let mut dataset = write(&uri(&dir), rows(vec![stations(vec![1.0])]), &ordered())
+        .await
+        .unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new(
         "pressure",
         DataType::Float64,
@@ -303,7 +303,7 @@ async fn append_rejects_a_type_change() {
     )
     .unwrap();
     let batch = NdRecordBatch::try_new_inferred(schema, vec![pressure]).unwrap();
-    let err = append(&mut dataset, rows(vec![batch]), &WriteOptions::default())
+    let err = append(&mut dataset, rows(vec![batch]), &ordered())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("pressure"), "{err}");
@@ -317,7 +317,7 @@ async fn scan_filters_and_limits() {
         sea_surface(2, 3, 290.0, "b"),
         stations(vec![1.0, 2.0]),
     ];
-    let dataset = write(&uri(&dir), rows(batches.clone()), &WriteOptions::default())
+    let dataset = write(&uri(&dir), rows(batches.clone()), &ordered())
         .await
         .unwrap();
 
@@ -358,15 +358,11 @@ async fn reserved_names_and_empty_streams_are_rejected() {
         NdArrowArray::try_new(Arc::new(Int32Array::from(vec![1])), dims(&[("x", 1)])).unwrap();
     let batch = NdRecordBatch::try_new_inferred(schema, vec![column]).unwrap();
     assert!(
-        write(&uri(&dir), rows(vec![batch]), &WriteOptions::default())
+        write(&uri(&dir), rows(vec![batch]), &ordered())
             .await
             .is_err()
     );
-    assert!(
-        write(&uri(&dir), rows(vec![]), &WriteOptions::default())
-            .await
-            .is_err()
-    );
+    assert!(write(&uri(&dir), rows(vec![]), &ordered()).await.is_err());
 }
 
 #[tokio::test]
@@ -376,9 +372,7 @@ async fn stream_errors_stop_the_write() {
         Ok(stations(vec![1.0])),
         Err(lance_nd::Error::InvalidArgument("source failed".into())),
     ]);
-    let err = write(&uri(&dir), input, &WriteOptions::default())
-        .await
-        .unwrap_err();
+    let err = write(&uri(&dir), input, &ordered()).await.unwrap_err();
     assert!(err.to_string().contains("source failed"));
 }
 
@@ -437,7 +431,7 @@ async fn column_options_are_stored_in_the_table() {
     let options = WriteOptions {
         column_defaults: Some(defaults.clone()),
         column_options: [("sst".to_string(), sst)].into(),
-        ..WriteOptions::default()
+        ..ordered()
     };
     let a = sea_surface(3, 4, 280.0, "a");
     let mut dataset = write(&uri(&dir), rows(vec![a.clone()]), &options)
@@ -461,13 +455,9 @@ async fn column_options_are_stored_in_the_table() {
 
     // A write without options gives the stored defaults to a new column.
     let b = stations(vec![1013.0, 1009.5]);
-    append(
-        &mut dataset,
-        rows(vec![b.clone()]),
-        &WriteOptions::default(),
-    )
-    .await
-    .unwrap();
+    append(&mut dataset, rows(vec![b.clone()]), &ordered())
+        .await
+        .unwrap();
     assert_leaves(&dataset, "pressure", COMPRESSION, "zstd");
 
     let read = scan(&dataset).try_collect().await.unwrap();
@@ -489,7 +479,7 @@ async fn column_defaults_change_only_on_request() {
     let lz4 = ColumnOptions::default().with_compression(Compression::Lz4);
     let options = WriteOptions {
         column_defaults: Some(zstd.clone()),
-        ..WriteOptions::default()
+        ..ordered()
     };
     let mut dataset = write(
         &uri(&dir),
@@ -509,7 +499,7 @@ async fn column_defaults_change_only_on_request() {
     .unwrap();
     let other = WriteOptions {
         column_defaults: Some(lz4.clone()),
-        ..WriteOptions::default()
+        ..ordered()
     };
     let error = append(&mut dataset, rows(vec![stations(vec![1.0])]), &other)
         .await
@@ -562,7 +552,7 @@ async fn compression_changes_the_stored_size() {
         let dir = tempfile::tempdir().unwrap();
         let options = WriteOptions {
             column_defaults: Some(ColumnOptions::default().with_compression(compression)),
-            ..WriteOptions::default()
+            ..ordered()
         };
         write(&uri(&dir), rows((0..4).map(field).collect()), &options)
             .await
@@ -576,9 +566,7 @@ async fn compression_changes_the_stored_size() {
 async fn empty_projection_reads_global_attributes() {
     let dir = tempfile::tempdir().unwrap();
     let batches = vec![sea_surface(2, 3, 280.0, "a"), sea_surface(2, 3, 290.0, "b")];
-    let dataset = write(&uri(&dir), rows(batches), &WriteOptions::default())
-        .await
-        .unwrap();
+    let dataset = write(&uri(&dir), rows(batches), &ordered()).await.unwrap();
     let rows = scan(&dataset).project(&[]).try_collect().await.unwrap();
     assert_eq!(rows.len(), 2);
     for (row, title) in rows.iter().zip(["a", "b"]) {
@@ -596,9 +584,7 @@ async fn empty_projection_without_global_attributes() {
         stations(vec![2.0, 3.0]),
         stations(vec![4.0]),
     ];
-    let dataset = write(&uri(&dir), rows(batches), &WriteOptions::default())
-        .await
-        .unwrap();
+    let dataset = write(&uri(&dir), rows(batches), &ordered()).await.unwrap();
     let rows = scan(&dataset).project(&[]).try_collect().await.unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|row| row.num_columns() == 0));
@@ -617,7 +603,7 @@ async fn projection_takes_whole_variables() {
     let dataset = write(
         &uri(&dir),
         rows(vec![sea_surface(2, 3, 280.0, "a")]),
-        &WriteOptions::default(),
+        &ordered(),
     )
     .await
     .unwrap();
@@ -649,7 +635,7 @@ async fn projection_takes_whole_variables() {
 #[tokio::test]
 async fn a_table_has_the_format_key() {
     let dir = tempfile::tempdir().unwrap();
-    let options = WriteOptions::default();
+    let options = ordered();
     write(&uri(&dir), rows(vec![stations(vec![1.0])]), &options)
         .await
         .unwrap();
@@ -660,7 +646,7 @@ async fn a_table_has_the_format_key() {
 
 /// A table of one row with the format key set to `version`.
 async fn table_of_format(dir: &tempfile::TempDir, version: &str) -> Dataset {
-    let options = WriteOptions::default();
+    let options = ordered();
     let mut dataset = write(&uri(dir), rows(vec![stations(vec![1.0])]), &options)
         .await
         .unwrap();
@@ -684,7 +670,7 @@ async fn a_table_of_the_earlier_format_reads_and_a_write_sets_the_format() {
     assert_eq!(read.len(), 1);
     assert_eq!(format_of(&dataset), Some(lance_nd::READ_VERSION));
 
-    let options = WriteOptions::default();
+    let options = ordered();
     append(&mut dataset, rows(vec![stations(vec![2.0])]), &options)
         .await
         .unwrap();
@@ -717,7 +703,7 @@ async fn a_table_without_the_format_key_is_rejected() {
     assert!(invalid(scan(&dataset).try_collect().await.map(|_| ())));
     assert!(invalid(variables(&dataset).map(|_| ())));
     assert!(invalid(
-        lance_nd::NdWriter::append(&uri(&dir), &WriteOptions::default())
+        lance_nd::NdWriter::append(&uri(&dir), &ordered())
             .await
             .map(|_| ())
     ));
@@ -729,7 +715,7 @@ async fn a_table_without_the_format_key_is_rejected() {
 #[tokio::test]
 async fn read_and_restore_an_earlier_version() {
     let dir = tempfile::tempdir().unwrap();
-    let options = WriteOptions::default();
+    let options = ordered();
     let mut dataset = write(&uri(&dir), rows(vec![stations(vec![1.0])]), &options)
         .await
         .unwrap();

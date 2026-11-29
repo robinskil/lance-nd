@@ -124,8 +124,8 @@ impl Writer {
         write_parallelism = None,
         casting = "no",
         storage_options = None,
-        defer_promotion = false,
-        group_variables = false,
+        exclusive = false,
+        max_group_variables = None,
         max_open_groups = None,
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -140,8 +140,8 @@ impl Writer {
         write_parallelism: Option<usize>,
         casting: &str,
         storage_options: Option<HashMap<String, String>>,
-        defer_promotion: bool,
-        group_variables: bool,
+        exclusive: bool,
+        max_group_variables: Option<usize>,
         max_open_groups: Option<usize>,
     ) -> PyResult<Self> {
         let mode = match mode {
@@ -160,9 +160,10 @@ impl Writer {
                 column_options: parse_column_options(column_options)?,
                 stats,
                 casting: parse_casting(casting)?,
-                defer_promotion,
+                exclusive,
                 storage_options: storage_options.unwrap_or_default(),
-                group_variables,
+                max_group_variables: max_group_variables
+                    .unwrap_or(WriteOptions::default().max_group_variables),
                 max_open_groups: max_open_groups.unwrap_or(WriteOptions::default().max_open_groups),
                 ..Default::default()
             },
@@ -185,8 +186,8 @@ impl Writer {
         write_parallelism = None,
         casting = "no",
         storage_options = None,
-        defer_promotion = false,
-        group_variables = false,
+        exclusive = false,
+        max_group_variables = None,
         max_open_groups = None,
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -198,17 +199,18 @@ impl Writer {
         write_parallelism: Option<usize>,
         casting: &str,
         storage_options: Option<HashMap<String, String>>,
-        defer_promotion: bool,
-        group_variables: bool,
+        exclusive: bool,
+        max_group_variables: Option<usize>,
         max_open_groups: Option<usize>,
     ) -> PyResult<Self> {
         let options = fragment_options(
             WriteOptions {
                 column_options: parse_column_options(column_options)?,
                 casting: parse_casting(casting)?,
-                defer_promotion,
+                exclusive,
                 storage_options: storage_options.unwrap_or_default(),
-                group_variables,
+                max_group_variables: max_group_variables
+                    .unwrap_or(WriteOptions::default().max_group_variables),
                 max_open_groups: max_open_groups.unwrap_or(WriteOptions::default().max_open_groups),
                 ..Default::default()
             },
@@ -441,19 +443,23 @@ impl Table {
     }
 
     /// Merge small fragments, split large fragments and remove deleted datasets.
-    #[pyo3(signature = (target_fragment_bytes = None, deleted_fraction = None, memory_limit = None))]
+    #[pyo3(signature = (target_fragment_bytes = None, deleted_fraction = None, memory_limit = None, max_group_variables = None, small_fragment_bytes = None))]
     fn compact(
         &mut self,
         py: Python<'_>,
         target_fragment_bytes: Option<u64>,
         deleted_fraction: Option<f32>,
         memory_limit: Option<u64>,
+        max_group_variables: Option<usize>,
+        small_fragment_bytes: Option<u64>,
     ) -> PyResult<HashMap<&'static str, usize>> {
         let defaults = CompactOptions::default();
         let options = CompactOptions {
             target_fragment_bytes: target_fragment_bytes.unwrap_or(defaults.target_fragment_bytes),
             deleted_fraction: deleted_fraction.unwrap_or(defaults.deleted_fraction),
             memory_limit: memory_limit.unwrap_or(defaults.memory_limit),
+            max_group_variables: max_group_variables.unwrap_or(defaults.max_group_variables),
+            small_fragment_bytes: small_fragment_bytes.unwrap_or(defaults.small_fragment_bytes),
         };
         let metrics =
             block_on(py, lance_nd::compact(&mut self.dataset, &options)).map_err(to_py)?;

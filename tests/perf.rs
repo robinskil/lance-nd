@@ -212,7 +212,7 @@ async fn append_time(width: usize, new: usize, promote: bool, defer: bool) -> (f
     table(uri, width, &base).await;
     let options = WriteOptions {
         casting: Casting::Promote,
-        defer_promotion: defer,
+        exclusive: defer,
         ..Default::default()
     };
     let start = Instant::now();
@@ -460,7 +460,7 @@ async fn grouped_run(group: bool, kinds: usize) -> [f64; 5] {
     let uri = dir.path().join("t.lance");
     let options = WriteOptions {
         target_fragment_bytes: env("LANCE_ND_TARGET_MB", 8) << 20,
-        group_variables: group,
+        max_open_groups: if group { 16 } else { 1 },
         ..Default::default()
     };
     let start = Instant::now();
@@ -479,6 +479,7 @@ async fn grouped_run(group: bool, kinds: usize) -> [f64; 5] {
     let written = dataset.get_fragments().len();
     let compact_options = lance_nd::CompactOptions {
         target_fragment_bytes: options.target_fragment_bytes as u64,
+        small_fragment_bytes: options.target_fragment_bytes as u64 / 2,
         ..Default::default()
     };
     let start = Instant::now();

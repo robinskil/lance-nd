@@ -44,6 +44,8 @@ impl FragmentStream {
         let params = WriteParams {
             mode: WriteMode::Append,
             data_storage_version: Some(FILE_VERSION),
+            // One stream is one data file: Lance must not start a second.
+            max_rows_per_file: u32::MAX as usize,
             store_params,
             file_writer_options: Some(FileWriterOptions {
                 data_cache_bytes: Some(buffer),

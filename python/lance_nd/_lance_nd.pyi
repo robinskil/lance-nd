@@ -40,8 +40,8 @@ class Writer:
         write_parallelism: int | None = None,
         casting: Casting = "no",
         storage_options: dict[str, str] | None = None,
-        defer_promotion: bool = False,
-        group_variables: bool = False,
+        exclusive: bool = False,
+        max_group_variables: int | None = None,
         max_open_groups: int | None = None,
     ) -> Writer:
         """A writer for a new table. ``mode`` is "create" or "overwrite".
@@ -49,14 +49,16 @@ class Writer:
         ``stats`` stores the min and max of each variable per row.
         ``target_fragment_bytes`` and ``write_parallelism`` override the
         fragment size and the number of parallel fragment writes.
-        ``casting`` is "no", "safe", "same_kind" or "promote", and
-        ``defer_promotion`` delays its widenings to ``finish()``, see
+        ``casting`` is "no", "safe", "same_kind" or "promote".
+        ``exclusive`` makes the whole write one commit at ``finish()``, see
         ``lance_nd.create``.
 
-        ``group_variables`` keeps one open file per group of datasets with
-        similar variables, so the fragments are full size and narrow. The
-        table then does not keep the row order. ``max_open_groups``
-        (default 16) limits the groups.
+        A dataset joins an open fragment that holds each of its variables.
+        A dataset with new variables joins the fragment that it shares the
+        most variables with, when the two have at most
+        ``max_group_variables`` (default 64) variables together. Else it
+        starts a new fragment. ``max_open_groups`` (default 16) limits the
+        open fragments, so the table does not keep the row order.
         """
 
     @staticmethod
@@ -67,8 +69,8 @@ class Writer:
         write_parallelism: int | None = None,
         casting: Casting = "no",
         storage_options: dict[str, str] | None = None,
-        defer_promotion: bool = False,
-        group_variables: bool = False,
+        exclusive: bool = False,
+        max_group_variables: int | None = None,
         max_open_groups: int | None = None,
     ) -> Writer:
         """A writer that appends to an existing table, see ``create``."""
@@ -167,19 +169,22 @@ class Table:
         target_fragment_bytes: int | None = None,
         deleted_fraction: float | None = None,
         memory_limit: int | None = None,
+        max_group_variables: int | None = None,
+        small_fragment_bytes: int | None = None,
     ) -> dict[str, int]:
         """Merge small fragments, split large fragments and remove deleted datasets.
 
-        The target is ``target_fragment_bytes`` in memory (default 128 MiB),
-        with the offsets and validity bits of each column. Each group of
-        fragments streams its rows to a new fragment, so it holds only a
-        read step and a write buffer in memory.
-        A fragment below half the target is merged with small fragments that
-        have the same or nearly the same variables, from anywhere in the
-        table. A fragment always joins a group that holds each of its
-        variables. A fragment with other variables joins a group only when
-        it shares at least half of the variables of both. A fragment without
-        a group to join stays as it is. The datasets do not keep their order.
+        The target is ``target_fragment_bytes`` on disk (default 128 MiB).
+        The plan reads only the fragment list, no data. A fragment is small
+        when its datasets that are not deleted are below
+        ``small_fragment_bytes`` on disk (default 64 MiB). The small
+        fragments with the same variables are one group. A group joins a
+        group that holds each of its variables. Two groups that share a
+        variable merge when they have at most ``max_group_variables``
+        (default 64) variables together. The fragments of each group stream
+        to new fragments of the target size, without their deleted datasets. A
+        fragment without a fragment to merge with stays as it is. The
+        datasets do not keep their order.
         A fragment above twice the target is split. A fragment with at least
         ``deleted_fraction`` deleted datasets (default 0.1) is written again
         without them. Groups of fragments rewrite in

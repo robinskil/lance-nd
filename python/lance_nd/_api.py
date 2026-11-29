@@ -1,6 +1,5 @@
 """Create, append to and open lance-nd tables."""
 
-import warnings
 from collections.abc import Sequence
 from types import TracebackType
 from typing import Any, TypeGuard
@@ -15,12 +14,6 @@ from lance_nd._typing import ArrowData, Casting, ColumnOptions, Mode, OnDrop
 
 Table = _lance_nd.Table
 Scanner = _lance_nd.Scanner
-
-
-_DEFER_WARNING = (
-    "defer_promotion: no other writer may write to the table until finish(). "
-    "A commit of another writer makes finish() fail, or is lost."
-)
 
 
 def _is_arrow(data: object) -> TypeGuard[ArrowData]:
@@ -194,8 +187,8 @@ def create(
     write_parallelism: int | None = None,
     casting: Casting = "no",
     storage_options: dict[str, str] | None = None,
-    defer_promotion: bool = False,
-    group_variables: bool = False,
+    exclusive: bool = False,
+    max_group_variables: int | None = None,
     max_open_groups: int | None = None,
 ) -> Writer:
     """A writer for a new table. ``mode`` is "create" or "overwrite".
@@ -213,29 +206,31 @@ def create(
     holds both, see :meth:`Table.widen`. A writer first commits the
     datasets that it wrote before such a widening.
 
-    ``defer_promotion`` keeps these commits and the widening out of sight
-    until ``finish()``, which then makes all datasets visible in one commit.
-    An abort leaves the table unchanged. It applies only to a table that
-    exists when the writer starts. Only one writer may write to the table
-    while the flag is on: when another writer commits first, ``finish()``
-    fails and commits nothing. A commit between that check and the final
-    commit is lost. The writer gives a ``UserWarning`` about this.
+    ``exclusive`` tells that no other writer changes the table until
+    ``finish()``. The writer of an existing table then commits nothing
+    before ``finish()``: no new variables and no widenings. ``finish()``
+    makes all of them visible in one commit, and an abort leaves the table
+    unchanged. When another writer commits first, ``finish()`` fails and
+    commits nothing. A commit between that check and the final commit is
+    lost. By default, several writers can append at the same time, and a
+    writer adds new variables to the table before it writes them.
 
     ``storage_options`` are the Lance storage options, for example
     ``aws_region`` or ``aws_endpoint``. An empty value uses the defaults of
     the environment.
 
-    The writer streams datasets to an open Lance fragment file, so it holds
-    only a small buffer in memory. It closes the file when its datasets
-    reach ``target_fragment_bytes`` (default 128 MiB) in memory.
-    ``write_parallelism`` (default 4) closed files complete at the same time.
-
-    ``group_variables`` keeps one open file per group of datasets with
-    similar variables, and closes a file when it reaches the target. The
-    fragments are then full size and narrow, also when the groups alternate.
-    The table does not keep the order of the datasets. ``max_open_groups``
-    (default 16) limits the groups. Above it, the writer closes its largest
-    group.
+    The writer streams datasets to open Lance fragments, so it holds only
+    a small buffer in memory. A dataset joins an open fragment that holds
+    each of its variables. A dataset with new variables joins the fragment
+    that it shares the most variables with, when the two have at most
+    ``max_group_variables`` (default 64) variables together. Else it starts
+    a new fragment. The writer keeps up to ``max_open_groups`` (default 16)
+    fragments open, and above it closes its largest fragment. The table
+    thus does not keep the order of the datasets. Use ``max_open_groups=1``
+    to keep the order. A fragment closes when its datasets reach
+    ``target_fragment_bytes`` (default 128 MiB) in memory.
+    ``write_parallelism`` (default 4) closed fragments complete at the same
+    time.
     """
     native = _lance_nd.Writer.create(
         uri,
@@ -247,12 +242,10 @@ def create(
         write_parallelism,
         casting,
         storage_options,
-        defer_promotion,
-        group_variables,
+        exclusive,
+        max_group_variables,
         max_open_groups,
     )
-    if defer_promotion:
-        warnings.warn(_DEFER_WARNING, stacklevel=2)
     return Writer(native)
 
 
@@ -263,13 +256,13 @@ def append(
     write_parallelism: int | None = None,
     casting: Casting = "no",
     storage_options: dict[str, str] | None = None,
-    defer_promotion: bool = False,
-    group_variables: bool = False,
+    exclusive: bool = False,
+    max_group_variables: int | None = None,
     max_open_groups: int | None = None,
 ) -> Writer:
     """A writer that appends to an existing table. See :func:`create` for
     the fragment options, ``casting``, ``storage_options``,
-    ``defer_promotion`` and the variable groups."""
+    ``exclusive`` and the open fragments."""
     native = _lance_nd.Writer.append(
         uri,
         column_options,
@@ -277,12 +270,10 @@ def append(
         write_parallelism,
         casting,
         storage_options,
-        defer_promotion,
-        group_variables,
+        exclusive,
+        max_group_variables,
         max_open_groups,
     )
-    if defer_promotion:
-        warnings.warn(_DEFER_WARNING, stacklevel=2)
     return Writer(native)
 
 

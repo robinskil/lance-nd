@@ -159,10 +159,10 @@ def test_fragment_options(table_uri):
 
 
 def test_variable_groups(table_uri):
-    with lance_nd.create(table_uri, group_variables=True, max_open_groups=1) as writer:
+    with lance_nd.create(table_uri, max_group_variables=8, max_open_groups=1) as writer:
         for title in "abc":
             writer.write(dataset(title))
-    with lance_nd.append(table_uri, group_variables=True) as writer:
+    with lance_nd.append(table_uri, max_group_variables=8) as writer:
         writer.write([dataset("d"), dataset("e")])
     table = lance_nd.open(table_uri)
     assert table.num_fragments == 2
@@ -389,11 +389,10 @@ def test_casting_promote_widens_the_table(table_uri):
     assert titles(table.scan(prune="sst.values > 2")) == ["a", "b", "c"]
 
 
-def test_defer_promotion_commits_once(table_uri):
+def test_exclusive_promotion_commits_once(table_uri):
     with lance_nd.create(table_uri, stats=True) as writer:
         writer.write(typed_dataset("a", np.float32))
-    with pytest.warns(UserWarning, match="no other writer"):
-        writer = lance_nd.append(table_uri, casting="promote", defer_promotion=True)
+    writer = lance_nd.append(table_uri, casting="promote", exclusive=True)
     with writer:
         writer.write(typed_dataset("b", np.float32))
         writer.write(typed_dataset("c", np.float64))
@@ -404,11 +403,10 @@ def test_defer_promotion_commits_once(table_uri):
     assert titles(table.scan(prune="sst.values > 2")) == ["a", "b", "c"]
 
 
-def test_defer_promotion_abort_changes_nothing(table_uri):
+def test_exclusive_abort_changes_nothing(table_uri):
     with lance_nd.create(table_uri) as writer:
         writer.write(typed_dataset("a", np.float32))
-    with pytest.warns(UserWarning):
-        writer = lance_nd.append(table_uri, casting="promote", defer_promotion=True)
+    writer = lance_nd.append(table_uri, casting="promote", exclusive=True)
     with pytest.raises(RuntimeError):
         with writer:
             writer.write(typed_dataset("b", np.float32))

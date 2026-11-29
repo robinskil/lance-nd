@@ -13,7 +13,6 @@ use nd_arrow_array::NdRecordBatch;
 use crate::cast::{Casting, cast_to};
 use crate::error::{Error, Result};
 use crate::format::add_format;
-use crate::memory::add_memory;
 use crate::options::{ColumnOptions, column_defaults, with_column_options};
 use crate::schema::conform_batch;
 use crate::stats::{add_stats, has_stats};
@@ -44,7 +43,8 @@ pub struct WriteOptions {
     /// Most rows that a writer encodes as one group.
     pub max_rows_per_group: usize,
     /// Most nd values that a writer encodes as one group. A group ends after
-    /// the row that reaches it.
+    /// the row that reaches it. A writer holds one group in memory, so the
+    /// default is about 32 MiB of 8-byte values.
     pub max_values_per_group: usize,
     /// Encoding defaults for the columns of a new table. The table stores
     /// them and gives them to each column that a later write adds.
@@ -60,38 +60,35 @@ pub struct WriteOptions {
     /// How a write treats a variable or attribute type that differs from the
     /// table, see [`Casting`].
     pub casting: Casting,
-    /// Under [`Casting::Promote`], keep the widens of a [`crate::NdWriter`]
-    /// out of sight until [`crate::NdWriter::finish`]. `finish` then makes
-    /// all rows and widens visible in one commit, and an abort leaves the
-    /// table unchanged. It applies only to a table that exists when the
-    /// writer starts.
+    /// `true` when no other writer changes the table until
+    /// [`crate::NdWriter::finish`]. The writer of an existing table then
+    /// commits nothing before `finish`: no new fields and no widens.
+    /// `finish` makes the rows, the new fields and the widens visible in one
+    /// commit, and an abort leaves the table unchanged.
     ///
-    /// Only one writer may write to the table while the flag is on. When
-    /// another commit changes the table first, `finish` fails and commits
-    /// nothing. A commit between that check and the final commit is lost.
-    pub defer_promotion: bool,
-    /// [`crate::NdWriter`] closes a fragment file when its rows reach this
-    /// many bytes in memory. The fragments are smaller on disk, as Lance
-    /// compresses them. A row is never split. [`write()`] ignores it.
+    /// When another commit changes the table first, `finish` fails and
+    /// commits nothing. A commit between that check and the final commit is
+    /// lost. With `false` (the default), several writers can append at the
+    /// same time, and a writer commits new fields before it writes them.
+    pub exclusive: bool,
+    /// A writer closes a fragment when its rows reach this many bytes in
+    /// memory. The fragments are smaller on disk, as Lance compresses
+    /// them. A row is never split.
     pub target_fragment_bytes: usize,
     /// The most closed fragment files that [`crate::NdWriter`] completes at
     /// the same time.
     pub write_parallelism: usize,
-    /// The bytes in memory that [`crate::NdWriter`] holds per open fragment
-    /// file. The writer holds the first rows of a file up to this size, and
-    /// the file then gets the columns of these rows. Lance buffers about
-    /// this size before it writes pages, or more for a file of many columns.
+    /// The bytes in memory that Lance buffers for an open fragment of
+    /// [`crate::NdWriter`] before it writes pages, or more for a fragment
+    /// of many columns.
     pub write_buffer_bytes: usize,
-    /// [`crate::NdWriter`] keeps one open fragment file per group of rows
-    /// with similar variables: rows that share at least half of their
-    /// variables, and rows whose variables a group holds. It closes a file
-    /// when it reaches
-    /// `target_fragment_bytes`. The fragments are then full size and narrow,
-    /// also when the rows of the groups alternate. The table does not keep
-    /// the row order.
-    pub group_variables: bool,
-    /// The most variable groups that [`crate::NdWriter`] keeps at the same
-    /// time. Above it, the writer closes its largest group.
+    /// The most variables of a fragment that gets new variables. A row with
+    /// new variables joins an open fragment of [`crate::NdWriter`] only
+    /// when the two have at most this number of variables together. The
+    /// default is 64.
+    pub max_group_variables: usize,
+    /// The most fragments that [`crate::NdWriter`] keeps open at the same
+    /// time. Above it, the writer closes its largest fragment.
     pub max_open_groups: usize,
     /// Lance storage options, for example the credentials of an object
     /// store, see [`crate::StorageOptions`]. [`append()`] uses the options of its
@@ -104,16 +101,16 @@ impl Default for WriteOptions {
         Self {
             mode: WriteMode::Create,
             max_rows_per_group: 1024,
-            max_values_per_group: 1 << 26,
+            max_values_per_group: 1 << 22,
             column_defaults: None,
             column_options: HashMap::new(),
             stats: false,
             casting: Casting::No,
-            defer_promotion: false,
+            exclusive: false,
             target_fragment_bytes: 128 << 20,
             write_parallelism: 4,
             write_buffer_bytes: 32 << 20,
-            group_variables: false,
+            max_group_variables: 64,
             max_open_groups: 16,
             storage_options: StorageOptions::new(),
         }
@@ -222,7 +219,6 @@ pub(crate) fn prepare_batch(
     if stats {
         batch = add_stats(&batch)?;
     }
-    batch = add_memory(&batch)?;
     let mut metadata = batch.schema().metadata().clone();
     metadata.extend(defaults.to_table_metadata());
     add_format(&mut metadata);

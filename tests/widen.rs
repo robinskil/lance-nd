@@ -11,6 +11,14 @@ use lance_nd::datafusion::logical_expr::{col, lit};
 use lance_nd::{Error, NdWriter, WriteOptions, scan, widen};
 use nd_arrow_array::{Dimensions, NdArrowArray, NdRecordBatch};
 
+/// Options that keep the row order: one open fragment at a time.
+fn ordered() -> WriteOptions {
+    WriteOptions {
+        max_open_groups: 1,
+        ..Default::default()
+    }
+}
+
 /// One row with the 1-D variable `name`.
 fn row(name: &str, values: ArrayRef) -> NdRecordBatch {
     let dims = Dimensions::try_new([(format!("{name}_dim"), values.len())]).unwrap();
@@ -22,10 +30,7 @@ fn row(name: &str, values: ArrayRef) -> NdRecordBatch {
 /// Rows: `v` as Float32 [1.5, 2.5], `w` only, `v` as Float32 [7.0].
 async fn table(dir: &tempfile::TempDir, stats: bool) -> Dataset {
     let uri = dir.path().join("table.lance").to_str().unwrap().to_string();
-    let options = WriteOptions {
-        stats,
-        ..Default::default()
-    };
+    let options = WriteOptions { stats, ..ordered() };
     let rows = vec![
         row("v", Arc::new(Float32Array::from(vec![1.5f32, 2.5]))),
         row("w", Arc::new(Int32Array::from(vec![3]))),
@@ -91,9 +96,7 @@ async fn widen_keeps_values_and_stats() {
     assert_eq!(rows.len(), 1);
 
     // The table now takes Float64 rows without a cast.
-    let mut writer = NdWriter::append(dataset.uri(), &WriteOptions::default())
-        .await
-        .unwrap();
+    let mut writer = NdWriter::append(dataset.uri(), &ordered()).await.unwrap();
     writer
         .write(stream::iter([Ok(row(
             "v",
@@ -175,9 +178,7 @@ async fn widen_rejects_other_casts_and_names() {
 async fn writer_from_before_a_widen_loses_no_values() {
     let dir = tempfile::tempdir().unwrap();
     let mut dataset = table(&dir, true).await;
-    let mut writer = NdWriter::append(dataset.uri(), &WriteOptions::default())
-        .await
-        .unwrap();
+    let mut writer = NdWriter::append(dataset.uri(), &ordered()).await.unwrap();
     let rows = vec![row("v", Arc::new(Float32Array::from(vec![9.5f32])))];
     writer
         .write(stream::iter(rows.into_iter().map(Ok)))
@@ -208,7 +209,7 @@ async fn append_from_before_a_widen_loses_no_values() {
     let result = lance_nd::append(
         &mut stale,
         stream::iter(rows.into_iter().map(Ok)),
-        &WriteOptions::default(),
+        &ordered(),
     )
     .await;
     let dataset = Dataset::open(dataset.uri()).await.unwrap();
@@ -229,7 +230,7 @@ mod promote {
         WriteOptions {
             stats: true,
             casting,
-            ..Default::default()
+            ..ordered()
         }
     }
 
@@ -418,7 +419,7 @@ mod promote {
 
         fn deferred() -> WriteOptions {
             WriteOptions {
-                defer_promotion: true,
+                exclusive: true,
                 ..options(Casting::Promote)
             }
         }
@@ -488,9 +489,7 @@ mod promote {
             let dir = tempfile::tempdir().unwrap();
             let dataset = table(&dir, true).await;
             let writer = promoted(&dataset).await;
-            let mut other = NdWriter::append(dataset.uri(), &WriteOptions::default())
-                .await
-                .unwrap();
+            let mut other = NdWriter::append(dataset.uri(), &ordered()).await.unwrap();
             other
                 .write(one("v", Arc::new(Float32Array::from(vec![9.0f32]))))
                 .await
@@ -591,7 +590,7 @@ async fn project_conflicts_with_an_unseen_append() {
         lance_nd::append(
             &mut dataset,
             stream::iter(rows.into_iter().map(Ok)),
-            &WriteOptions::default(),
+            &ordered(),
         )
         .await
         .unwrap();
@@ -628,7 +627,7 @@ async fn widen_with_concurrent_appends_loses_no_values() {
         let rows: Vec<_> = (0..4)
             .map(|i| Ok(row("v", Arc::new(Float32Array::from(vec![i as f32])))))
             .collect();
-        let mut dataset = lance_nd::write(&uri, stream::iter(rows), &WriteOptions::default())
+        let mut dataset = lance_nd::write(&uri, stream::iter(rows), &ordered())
             .await
             .unwrap();
         let done = Arc::new(AtomicBool::new(false));
@@ -647,9 +646,7 @@ async fn widen_with_concurrent_appends_loses_no_values() {
                         }
                         i += 1;
                         let value = (id * 100_000 + i) as f32;
-                        let mut writer = NdWriter::append(&uri, &WriteOptions::default())
-                            .await
-                            .unwrap();
+                        let mut writer = NdWriter::append(&uri, &ordered()).await.unwrap();
                         let rows = [Ok(row("v", Arc::new(Float32Array::from(vec![value]))))];
                         match writer.write(stream::iter(rows)).await {
                             Ok(()) => {}
@@ -728,9 +725,7 @@ async fn widen_a_table_without_fragments() {
     widen(&mut dataset, "v", &DataType::Float64).await.unwrap();
     assert_eq!(value_type(&dataset, "v"), DataType::Float64);
     assert_eq!(stats_type(&dataset, "v"), DataType::Float64);
-    let mut writer = NdWriter::append(dataset.uri(), &WriteOptions::default())
-        .await
-        .unwrap();
+    let mut writer = NdWriter::append(dataset.uri(), &ordered()).await.unwrap();
     writer
         .write(stream::iter([Ok(row(
             "v",
@@ -794,9 +789,7 @@ async fn stats_keep_their_values_after_a_widen() {
     assert_eq!(rows_above(&dataset, 2.0).await.len(), 2);
 
     // Rows after the widen get Float64 stats.
-    let mut writer = NdWriter::append(dataset.uri(), &WriteOptions::default())
-        .await
-        .unwrap();
+    let mut writer = NdWriter::append(dataset.uri(), &ordered()).await.unwrap();
     writer
         .write(stream::iter([Ok(row(
             "v",
@@ -817,8 +810,8 @@ async fn stats_keep_their_values_after_a_deferred_widen() {
     let dataset = table(&dir, true).await;
     let options = WriteOptions {
         casting: Casting::Promote,
-        defer_promotion: true,
-        ..Default::default()
+        exclusive: true,
+        ..ordered()
     };
     let mut writer = NdWriter::append(dataset.uri(), &options).await.unwrap();
     for values in [

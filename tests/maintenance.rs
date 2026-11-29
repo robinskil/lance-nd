@@ -228,6 +228,7 @@ async fn compact_splits_a_large_fragment_by_size() {
     // Far below the size of one row: each row becomes a fragment.
     let options = CompactOptions {
         target_fragment_bytes: 16,
+        small_fragment_bytes: 8,
         ..Default::default()
     };
     let metrics = compact(&mut dataset, &options).await.unwrap();
@@ -247,6 +248,7 @@ async fn compact_keeps_fragments_near_the_target() {
     let mut dataset = table(&dir, 12, false).await;
     let options = CompactOptions {
         target_fragment_bytes: 1,
+        small_fragment_bytes: 0,
         ..Default::default()
     };
     let metrics = compact(&mut dataset, &options).await.unwrap();

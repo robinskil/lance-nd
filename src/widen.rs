@@ -468,6 +468,6 @@ mod tests {
             .iter()
             .map(|f| f.name.as_str())
             .collect();
-        assert_eq!(names, ["v", crate::MEMORY_COLUMN]);
+        assert_eq!(names, ["v"]);
     }
 }

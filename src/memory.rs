@@ -1,45 +1,17 @@
-//! The memory column: the bytes in memory of each row.
-//!
-//! A writer and a compaction size fragments by memory. Lance stores only
-//! the size of a fragment on disk, so each row stores its own size in
-//! [`MEMORY_COLUMN`]. A compaction then sums one small column to plan.
+//! The bytes in memory of rows. A writer closes a fragment file by them.
 
-use std::sync::Arc;
-
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, UInt64Array};
-use arrow::datatypes::{DataType, Field, Schema, UInt64Type};
-
-use crate::error::Result;
-
-/// The column with the bytes in memory of each row. Its name starts with
-/// [`crate::STATS_PREFIX`], so readers leave it out of the nd record
-/// batches. A row without a value, as an older writer leaves it, has no
-/// known size.
-pub const MEMORY_COLUMN: &str = "__stats__memory";
+use arrow::array::{Array, AsArray, RecordBatch, UInt64Array};
+use arrow::datatypes::DataType;
 
 /// The bytes in memory of each row of `batch`, in all its columns: the
 /// values, and the offsets and validity bits of each list and struct. A
 /// null variable has no values, but its offsets and bits still count.
-pub(crate) fn row_memory(batch: &RecordBatch) -> UInt64Array {
+fn row_memory(batch: &RecordBatch) -> UInt64Array {
     let mut bits = vec![0u64; batch.num_rows()];
     for column in batch.columns() {
         add_bits(column.as_ref(), &mut bits);
     }
     UInt64Array::from_iter_values(bits.into_iter().map(|bits| bits.div_ceil(8)))
-}
-
-/// The bits in memory of one row of each field of `schema` when the row
-/// lacks the field, as [`crate::schema::absent`] fills it.
-pub(crate) fn absent_bits(schema: &Schema) -> Result<Vec<u64>> {
-    schema
-        .fields()
-        .iter()
-        .map(|field| {
-            let mut bits = [0u64];
-            add_bits(crate::schema::absent(field, 1)?.as_ref(), &mut bits);
-            Ok(bits[0])
-        })
-        .collect()
 }
 
 /// Adds the bits in memory of each row of `array` to `rows`.
@@ -125,42 +97,17 @@ fn add_spans<O: Copy>(rows: &mut [u64], offsets: &[O], width: u64, span: impl Fn
     }
 }
 
-/// `batch` with [`MEMORY_COLUMN`] set to [`row_memory`], in place of an
-/// existing column of that name.
-pub(crate) fn add_memory(batch: &RecordBatch) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
-    let mut columns = batch.columns().to_vec();
-    let index = match schema.index_of(MEMORY_COLUMN) {
-        Ok(index) => index,
-        Err(_) => {
-            fields.push(Arc::new(Field::new(MEMORY_COLUMN, DataType::UInt64, true)));
-            columns.push(Arc::new(UInt64Array::from(vec![0; batch.num_rows()])));
-            columns.len() - 1
-        }
-    };
-    // A column of 8 byte values without nulls, as it is written.
-    columns[index] = Arc::new(UInt64Array::from(vec![0; batch.num_rows()]));
-    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-    let sized = RecordBatch::try_new(schema.clone(), columns.clone())?;
-    columns[index] = Arc::new(row_memory(&sized)) as ArrayRef;
-    Ok(RecordBatch::try_new(schema, columns)?)
-}
-
-/// The bytes in memory of the rows of `batch`, from [`MEMORY_COLUMN`] when
-/// it has a value in each row, else from [`row_memory`].
-pub(crate) fn memory_sum(batch: &RecordBatch) -> u64 {
-    if let Some(column) = batch.column_by_name(MEMORY_COLUMN)
-        && column.null_count() == 0
-        && let Some(memory) = column.as_primitive_opt::<UInt64Type>()
-    {
-        return memory.values().iter().sum();
-    }
+/// The bytes in memory of all rows of `batch`.
+pub(crate) fn batch_memory(batch: &RecordBatch) -> u64 {
     row_memory(batch).values().iter().sum()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{Field, Schema};
+
     use super::*;
 
     #[test]
@@ -172,6 +119,5 @@ mod tests {
         let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
         // A 4 byte offset and a validity bit per row, without values.
         assert_eq!(row_memory(&batch).values().to_vec(), [5, 5, 5]);
-        assert_eq!(absent_bits(&schema).unwrap(), [33]);
     }
 }

@@ -161,9 +161,9 @@ async fn abort_commits_no_rows() {
 
     let dataset = Dataset::open(&uri).await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
-    // The first row with `extra` adds the empty column to the table.
-    assert_eq!(dataset.version().version, version + 1);
-    assert_eq!(variables(&dataset).unwrap().len(), 2);
+    // The writer held the row with `extra`, so it added no column.
+    assert_eq!(dataset.version().version, version);
+    assert_eq!(variables(&dataset).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -324,10 +324,9 @@ async fn concurrent_schema_change() {
     let mut first = NdWriter::append(&uri, &ordered()).await.unwrap();
     let mut second = NdWriter::append(&uri, &ordered()).await.unwrap();
     first.write(rows(vec![station_var("one")])).await.unwrap();
-    // Each writer adds its variable to the table at its first row. Lance
-    // rejects the second schema change, and the writer fails.
-    assert!(second.write(rows(vec![station_var("two")])).await.is_err());
+    second.write(rows(vec![station_var("two")])).await.unwrap();
     first.finish().await.unwrap();
+    // Lance rejects the second schema change: two Project commits conflict.
     assert!(second.finish().await.is_err());
     let dataset = Dataset::open(&uri).await.unwrap();
     // The first writer adds its variable, then appends its rows.
@@ -987,9 +986,12 @@ fn sst_psal(values: usize, title: &str) -> NdRecordBatch {
 }
 
 /// Options that open a fragment file at the first row.
+/// Options that write each row at once, so a new column gets a new data
+/// file.
 fn streamed() -> WriteOptions {
     WriteOptions {
         write_buffer_bytes: 1,
+        memory_limit: 0,
         ..ordered()
     }
 }
@@ -1091,7 +1093,7 @@ async fn a_compaction_makes_one_data_file_of_a_fragment_with_two() {
     let dir = tempfile::tempdir().unwrap();
     let uri = uri(&dir);
     let batches = vec![sst_psal(0, "a"), sst_psal(10, "b")];
-    write_one_by_one(&uri, batches.clone(), &ordered()).await;
+    write_one_by_one(&uri, batches.clone(), &streamed()).await;
     let mut writer = NdWriter::append(&uri, &ordered()).await.unwrap();
     writer.write(rows(vec![sst_psal(5, "c")])).await.unwrap();
     let mut dataset = writer.finish().await.unwrap();
@@ -1207,7 +1209,7 @@ async fn new_attribute_keys_go_to_new_data_files() {
     let dir = tempfile::tempdir().unwrap();
     let uri = uri(&dir);
     let batches: Vec<NdRecordBatch> = (0..40).map(|i| sst_with_key(&format!("k{i}"))).collect();
-    let mut dataset = write_one_by_one(&uri, batches.clone(), &WriteOptions::default()).await;
+    let mut dataset = write_one_by_one(&uri, batches.clone(), &streamed()).await;
     // Each new key adds a data file. A fragment closes at 8 data files.
     let fragments = dataset.get_fragments();
     assert!(fragments.len() <= 6, "{} fragments", fragments.len());
@@ -1244,7 +1246,7 @@ async fn a_new_variable_attribute_goes_to_a_new_data_file() {
         .unwrap()
         .with_attributes(Attributes::new().with("title", "b"));
     let batches = vec![plain.clone(), labeled.clone(), plain];
-    let dataset = write_one_by_one(&uri(&dir), batches.clone(), &WriteOptions::default()).await;
+    let dataset = write_one_by_one(&uri(&dir), batches.clone(), &streamed()).await;
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].metadata().files.len(), 2);
@@ -1253,4 +1255,64 @@ async fn a_new_variable_attribute_goes_to_a_new_data_file() {
         assert_eq!(row.columns(), want.columns());
         assert_eq!(row.attributes(), want.attributes());
     }
+}
+
+#[tokio::test]
+async fn held_rows_share_one_data_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let batches: Vec<NdRecordBatch> = (0..40).map(|i| sst_with_key(&format!("k{i}"))).collect();
+    let dataset = write_one_by_one(&uri(&dir), batches.clone(), &WriteOptions::default()).await;
+    // All rows fit in the memory limit: one fragment, one data file.
+    let fragments = dataset.get_fragments();
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(fragments[0].metadata().files.len(), 1);
+    let mut want: Vec<String> = batches
+        .iter()
+        .map(|row| format!("{:?}", row.attributes()))
+        .collect();
+    want.sort();
+    assert_eq!(attributes_of(&dataset).await, want);
+}
+
+#[tokio::test]
+async fn a_shared_append_of_held_rows_commits_the_schema_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = uri(&dir);
+    let version = table_with_one_row(&uri).await.version().version;
+    let mut writer = NdWriter::append(&uri, &WriteOptions::default())
+        .await
+        .unwrap();
+    for i in 0..10 {
+        let row = station_var(&format!("v{i}"));
+        writer.write(rows(vec![row])).await.unwrap();
+    }
+    writer.finish().await.unwrap();
+    // One schema commit for all new variables, then one commit of the rows.
+    let latest = Dataset::open(&uri).await.unwrap();
+    assert!(
+        latest.version().version <= version + 3,
+        "{}",
+        latest.version().version
+    );
+    assert_eq!(variables(&latest).unwrap().len(), 11);
+    assert_eq!(latest.count_rows(None).await.unwrap(), 11);
+}
+
+#[tokio::test]
+async fn a_small_memory_limit_keeps_rows_correct() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = WriteOptions {
+        memory_limit: 1,
+        max_open_groups: 4,
+        ..Default::default()
+    };
+    let batches: Vec<NdRecordBatch> = (0..30)
+        .map(|i| match i % 3 {
+            0 => sst(2, &format!("r{i}")),
+            1 => station_var(&format!("v{}", i % 5)),
+            _ => sst_psal(i, &format!("r{i}")),
+        })
+        .collect();
+    let dataset = write_one_by_one(&uri(&dir), batches.clone(), &options).await;
+    assert_eq!(read_all(&dataset).await.len(), 30);
 }

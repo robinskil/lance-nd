@@ -20,8 +20,6 @@ pub(super) struct StagedSchema {
     schema: Option<(Schema, LanceSchema)>,
     /// The position of each top-level field of `schema`, by name.
     index: HashMap<String, usize>,
-    /// A count of the changes of the schema.
-    generation: u64,
 }
 
 impl StagedSchema {
@@ -38,14 +36,8 @@ impl StagedSchema {
     }
 
     fn set(&mut self, arrow: Schema, lance: LanceSchema) {
-        self.generation += 1;
         self.index = name_index(&arrow);
         self.schema = Some((arrow, lance));
-    }
-
-    /// A count that grows with each change of the schema.
-    pub fn generation(&self) -> u64 {
-        self.generation
     }
 
     /// The schema as Lance, or `None` before the first row.
@@ -152,7 +144,6 @@ impl StagedSchema {
                 .insert(field.name().clone(), first_added + offset);
         }
         self.schema = Some((arrow, lance));
-        self.generation += 1;
         Ok(())
     }
 

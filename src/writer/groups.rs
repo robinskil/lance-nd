@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use lance::table::format::Fragment;
 use tokio::task::JoinHandle;
@@ -17,19 +18,25 @@ use crate::stream::FragmentStream;
 
 /// The most data files of one fragment. Each open file has its own write
 /// buffer, and a read opens each file of the columns that it needs.
-const MAX_FILES: usize = 8;
+pub(super) const MAX_FILES: usize = 8;
 
-/// An open fragment and its rows.
+/// The rows of one open fragment: the rows in its data files, and the rows
+/// that the writer holds in memory until it writes them.
 #[derive(Default)]
 pub(super) struct Group {
-    /// The columns of all data files.
+    /// The columns of all rows: in the data files and held.
     names: HashSet<String>,
-    /// The number of columns that are variables.
+    /// The number of `names` that are variables.
     variables: usize,
+    /// The columns of the data files.
+    written: HashSet<String>,
     files: Vec<OpenFile>,
+    /// The rows in the data files and their size in memory.
     rows: usize,
-    /// The size in memory of the rows.
-    bytes: usize,
+    written_bytes: usize,
+    /// The rows that the writer holds, with their sizes in memory.
+    held: Vec<(RecordBatch, usize)>,
+    held_bytes: usize,
 }
 
 /// A data file that takes rows.
@@ -40,17 +47,40 @@ struct OpenFile {
 }
 
 impl Group {
-    /// The size in memory of the rows of the group.
+    /// The size in memory of all rows of the fragment.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.written_bytes + self.held_bytes
     }
 
-    /// The number of columns of all data files.
-    pub fn columns(&self) -> usize {
-        self.names.len()
+    /// The size in memory of the rows in the data files.
+    pub fn written_bytes(&self) -> usize {
+        self.written_bytes
     }
 
-    /// The columns of `batch` that no data file of the group has.
+    /// The size in memory of the held rows.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    /// The bytes that Lance buffers for the data files.
+    pub fn buffer_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .map(|file| file.stream.buffer_bytes())
+            .sum()
+    }
+
+    /// The number of data files.
+    pub fn files(&self) -> usize {
+        self.files.len()
+    }
+
+    /// The columns of all rows.
+    pub fn names(&self) -> &HashSet<String> {
+        &self.names
+    }
+
+    /// The columns of `batch` that the group lacks.
     pub fn new_names(&self, batch: &RecordBatch) -> HashSet<String> {
         let schema = batch.schema();
         let names = schema.fields().iter().map(|field| field.name());
@@ -58,14 +88,48 @@ impl Group {
         new.cloned().collect()
     }
 
-    /// `true` when the group can get one more data file.
+    /// `true` when the group can get one more data file, also after the
+    /// file of its held columns.
     pub fn can_grow(&self) -> bool {
-        self.files.len() < MAX_FILES
+        let pending = usize::from(self.names.len() > self.written.len());
+        self.files.len() + pending < MAX_FILES
     }
 
-    /// Add a data file for the columns of `schema`, which the group lacks:
-    /// new top-level columns, or new children of a struct that it has.
-    /// The rows that the group already has get nulls in the new file.
+    /// Hold `batch` of `bytes` in memory until the writer writes it.
+    pub fn hold(&mut self, batch: RecordBatch, bytes: usize) {
+        self.add_names(&batch);
+        self.held.push((batch, bytes));
+        self.held_bytes += bytes;
+    }
+
+    /// The held rows. The group then holds none.
+    pub fn take_held(&mut self) -> Vec<(RecordBatch, usize)> {
+        self.held_bytes = 0;
+        std::mem::take(&mut self.held)
+    }
+
+    /// Set the columns of the group to the columns of `rows`, for a new
+    /// fragment of these rows.
+    pub fn reset_names<'a>(&mut self, rows: impl IntoIterator<Item = &'a RecordBatch>) {
+        self.names.clear();
+        self.variables = 0;
+        for batch in rows {
+            self.add_names(batch);
+        }
+    }
+
+    fn add_names(&mut self, batch: &RecordBatch) {
+        let schema = batch.schema();
+        for field in schema.fields() {
+            if self.names.insert(field.name().clone()) {
+                self.variables += usize::from(is_variable(field.name()));
+            }
+        }
+    }
+
+    /// Add a data file for the columns of `schema`, which the data files
+    /// lack: new top-level columns, or new children of a struct that they
+    /// have. The rows in the data files get nulls in the new file.
     pub async fn add_file(&mut self, mut stream: FragmentStream, schema: SchemaRef) -> Result<()> {
         if self.rows > 0 {
             let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
@@ -74,24 +138,29 @@ impl Group {
             stream.send(conform_batch(&rows, &schema)?).await?;
         }
         for field in schema.fields() {
-            if self.names.insert(field.name().clone()) {
-                self.variables += usize::from(is_variable(field.name()));
-            }
+            self.written.insert(field.name().clone());
         }
         self.files.push(OpenFile { stream, schema });
         Ok(())
     }
 
-    /// Stream `batch` of `bytes` in memory to each data file. A file gets
-    /// nulls for its columns that `batch` lacks. Waits when a file write is
-    /// slower than the rows.
-    pub async fn send(&mut self, batch: &RecordBatch, bytes: usize) -> Result<()> {
+    /// Stream `batches` of `bytes` in memory to each data file, as one
+    /// merged batch per file. A file gets nulls for its columns that a batch
+    /// lacks. Waits when a file write is slower than the rows.
+    pub async fn send(&mut self, batches: &[RecordBatch], bytes: usize) -> Result<()> {
         for file in &mut self.files {
-            let part = conform_batch(batch, &file.schema)?;
-            file.stream.send(part).await?;
+            let parts = batches
+                .iter()
+                .map(|batch| conform_batch(batch, &file.schema))
+                .collect::<Result<Vec<_>>>()?;
+            let merged = match parts.len() {
+                1 => parts.into_iter().next().expect("one part"),
+                _ => concat_batches(&file.schema, &parts)?,
+            };
+            file.stream.send(merged).await?;
         }
-        self.rows += batch.num_rows();
-        self.bytes += bytes;
+        self.rows += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        self.written_bytes += bytes;
         Ok(())
     }
 
@@ -104,12 +173,12 @@ impl Group {
     ) -> Option<Vec<FieldRef>> {
         let mut parts = Vec::new();
         for name in &self.names {
-            let held: Vec<&Field> = self
+            let written: Vec<&Field> = self
                 .files
                 .iter()
                 .filter_map(|file| file.schema.field_with_name(name).ok())
                 .collect();
-            if let Some(part) = missing(&held, staged(name)?)? {
+            if let Some(part) = missing(&written, staged(name)?)? {
                 parts.push(Arc::new(part));
             }
         }
@@ -117,14 +186,20 @@ impl Group {
     }
 
     /// End the data files. The task completes them and gives one fragment
-    /// with all of them.
-    pub fn close(self) -> JoinHandle<Result<Vec<Fragment>>> {
-        let files: Vec<AbortOnDrop> = self
-            .files
+    /// with all of them. `None` without data files. The group keeps its
+    /// held rows and its columns.
+    pub fn close_files(&mut self) -> Option<JoinHandle<Result<Vec<Fragment>>>> {
+        if self.files.is_empty() {
+            return None;
+        }
+        self.rows = 0;
+        self.written_bytes = 0;
+        self.written.clear();
+        let files: Vec<AbortOnDrop> = std::mem::take(&mut self.files)
             .into_iter()
             .map(|file| AbortOnDrop(file.stream.close()))
             .collect();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut fragment: Option<Fragment> = None;
             for mut file in files {
                 let part = one_fragment((&mut file.0).await??)?;
@@ -137,7 +212,7 @@ impl Group {
                 }
             }
             Ok(fragment.into_iter().collect())
-        })
+        }))
     }
 
     /// Stop the writes of the data files. Their rows are never committed.
@@ -194,40 +269,40 @@ pub(super) fn choose(groups: &[Group], batch: &RecordBatch, max_variables: usize
     Some(eligible[best])
 }
 
-/// The part of the staged field `staged` that the `held` parts of the
+/// The part of the staged field `staged` that the `written` parts of the
 /// field lack: `Some(None)` when they hold all of it, and `None` when they
 /// differ in another way than new struct children. The parts of a struct
 /// can be in several data files, each with some of its children.
-fn missing(held: &[&Field], staged: &Field) -> Option<Option<Field>> {
-    if held.is_empty() {
+fn missing(written: &[&Field], staged: &Field) -> Option<Option<Field>> {
+    if written.is_empty() {
         return Some(Some(staged.clone()));
     }
-    if held
+    if written
         .iter()
         .any(|field| field.is_nullable() != staged.is_nullable())
     {
         return None;
     }
     let DataType::Struct(children) = staged.data_type() else {
-        let same = held
+        let same = written
             .iter()
             .all(|field| field.data_type() == staged.data_type());
         return same.then_some(None);
     };
     let mut parts = Vec::new();
     for child in children {
-        let mut held_children = Vec::new();
-        for field in held {
+        let mut written_children = Vec::new();
+        for field in written {
             let DataType::Struct(fields) = field.data_type() else {
                 return None;
             };
-            held_children.extend(fields.find(child.name()).map(|(_, f)| f.as_ref()));
+            written_children.extend(fields.find(child.name()).map(|(_, f)| f.as_ref()));
         }
-        if let Some(part) = missing(&held_children, child)? {
+        if let Some(part) = missing(&written_children, child)? {
             parts.push(part);
         }
     }
-    let gone = held.iter().any(|field| match field.data_type() {
+    let gone = written.iter().any(|field| match field.data_type() {
         DataType::Struct(fields) => fields.iter().any(|f| children.find(f.name()).is_none()),
         _ => true,
     });
@@ -244,7 +319,7 @@ fn missing(held: &[&Field], staged: &Field) -> Option<Option<Field>> {
     }
 }
 
-/// The index of the group with the most bytes in memory.
-pub(super) fn largest(groups: &[Group]) -> Option<usize> {
-    (0..groups.len()).max_by_key(|&index| groups[index].bytes())
+/// The index of the group with the most `size`.
+pub(super) fn largest(groups: &[Group], size: impl Fn(&Group) -> usize) -> Option<usize> {
+    (0..groups.len()).max_by_key(|&index| size(&groups[index]))
 }

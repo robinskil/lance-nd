@@ -43,6 +43,7 @@ class Writer:
         exclusive: bool = False,
         max_group_variables: int | None = None,
         max_open_groups: int | None = None,
+        memory_limit: int | None = None,
     ) -> Writer:
         """A writer for a new table. ``mode`` is "create" or "overwrite".
 
@@ -59,6 +60,8 @@ class Writer:
         ``max_group_variables`` (default 64) variables together. Else it
         starts a new fragment. ``max_open_groups`` (default 16) limits the
         open fragments, so the table does not keep the row order.
+        The writer holds datasets in memory up to ``memory_limit`` (default
+        512 MiB), with the write buffers of its open fragments.
         """
 
     @staticmethod
@@ -72,6 +75,7 @@ class Writer:
         exclusive: bool = False,
         max_group_variables: int | None = None,
         max_open_groups: int | None = None,
+        memory_limit: int | None = None,
     ) -> Writer:
         """A writer that appends to an existing table, see ``create``."""
 

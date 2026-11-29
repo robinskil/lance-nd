@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 pub(crate) use self::commit::open_existing;
 use self::commit::{commit_rows, numbered, overwrite_operation, publish};
-use self::groups::{Group, choose, largest};
+use self::groups::{Group, MAX_FILES, choose, largest};
 use self::staged::StagedSchema;
 use crate::cast::Casting;
 use crate::encode::{RowDecoder, encode_rows};
@@ -38,16 +38,23 @@ use crate::write::{
     table_has_stats,
 };
 
+/// The most bytes in memory of the held rows that the writer merges into
+/// one batch. A merge copies the rows, so a chunk keeps that copy small.
+const MERGE_BYTES: usize = 16 << 20;
+
 /// The bytes that Lance buffers per column of a later data file of a
 /// fragment.
 const EXTRA_COLUMN_BUFFER: usize = 1 << 20;
 
 /// A writer that makes all its rows visible in one commit.
 ///
-/// [`NdWriter::write`] streams rows to open Lance fragments. Lance writes
-/// a page when a column buffer is full, so the writer holds about
-/// [`WriteOptions::write_buffer_bytes`] in memory per open fragment, not a
-/// full fragment. The rule of [`crate::group`] selects the fragment of a
+/// [`NdWriter::write`] holds rows in memory per open fragment, and streams
+/// them to Lance when the rows and the write buffers of the open data files
+/// pass [`WriteOptions::memory_limit`], or when a fragment reaches its size.
+/// The new columns of the held rows of a fragment then go to one new data
+/// file. Lance writes a page when a column buffer is full, so the writer
+/// never holds a full fragment. The rule of [`crate::group`] selects the
+/// fragment of a
 /// row: a row joins a fragment that holds each of its variables, and its
 /// other variables are absent. A row with new variables joins the fragment
 /// that it shares the most variables with, up to
@@ -294,12 +301,7 @@ impl NdWriter {
     /// A schema conflict changes nothing, so it only rejects `batches`. A
     /// failed fragment write makes the writer fail.
     async fn push(&mut self, batches: Vec<RecordBatch>) -> Result<()> {
-        let generation = self.staged.generation();
         self.staged.grow(&batches, self.base_max_field_id())?;
-        if self.staged.generation() != generation {
-            let result = self.extend_groups().boxed().await;
-            self.fail_on(result)?;
-        }
         for batch in batches {
             let result = self.add(batch).boxed().await;
             self.fail_on(result)?;
@@ -307,9 +309,9 @@ impl NdWriter {
         Ok(())
     }
 
-    /// Stream `batch` to the fragment of its group, by the rule of
-    /// [`crate::group`]. The fragment gets a new data file for the columns
-    /// that it lacks.
+    /// Hold `batch` in the group of the rule of [`crate::group`]. A group
+    /// writes its rows when they reach the fragment size, and the writer
+    /// writes rows when its memory passes [`WriteOptions::memory_limit`].
     async fn add(&mut self, batch: RecordBatch) -> Result<()> {
         let bytes = batch_memory(&batch) as usize;
         let max_variables = self.options.max_group_variables;
@@ -317,52 +319,109 @@ impl NdWriter {
             Some(index) => index,
             None => self.new_group().await?,
         };
-        let new = self.groups[index].new_names(&batch);
-        if !new.is_empty() {
-            let parts = new.iter().map(|name| self.staged.field(name).cloned());
-            let parts = parts.collect::<Option<Vec<_>>>();
-            let parts = parts.ok_or_else(|| Error::InvalidTable("no staged field".into()))?;
-            self.add_file(index, &parts).await?;
-        }
-        self.groups[index].send(&batch, bytes).await?;
+        self.groups[index].hold(batch, bytes);
         if self.groups[index].bytes() >= self.options.target_fragment_bytes {
-            self.flush(index).await?;
+            self.write_held(index).await?;
         }
-        Ok(())
+        self.keep_within_limit().await
     }
 
     /// The index of a new group. Above the limit of groups, the writer
-    /// first writes its largest group.
+    /// first writes and closes its largest group.
     async fn new_group(&mut self) -> Result<usize> {
         while self.groups.len() >= self.options.max_open_groups.max(1) {
-            let largest = largest(&self.groups).expect("a group");
+            let largest = largest(&self.groups, Group::bytes).expect("a group");
             self.flush(largest).await?;
         }
         self.groups.push(Group::default());
         Ok(self.groups.len() - 1)
     }
 
-    /// Give each group the new struct children of its fields, for example
-    /// a new attribute, in a new data file. A group that differs from the
-    /// staged schema in another way, or that can get no more data files,
-    /// is written.
-    async fn extend_groups(&mut self) -> Result<()> {
-        let mut extend = Vec::new();
-        let mut flush = Vec::new();
-        for (index, group) in self.groups.iter().enumerate() {
-            match group.missing_parts(|name| self.staged.field(name)) {
-                Some(parts) if parts.is_empty() => {}
-                Some(parts) if group.can_grow() => extend.push((index, parts)),
-                _ => flush.push(index),
+    /// The memory of the writer: the held rows and the Lance buffers.
+    fn memory(&self) -> usize {
+        let group = |group: &Group| group.held_bytes() + group.buffer_bytes();
+        self.groups.iter().map(group).sum()
+    }
+
+    /// Write held rows, and then close fragments, until the memory of the
+    /// writer is within [`WriteOptions::memory_limit`]. One fragment always
+    /// stays open, so that a small limit does not close a fragment per row.
+    async fn keep_within_limit(&mut self) -> Result<()> {
+        while self.memory() > self.options.memory_limit {
+            let held = largest(&self.groups, Group::held_bytes)
+                .filter(|&index| self.groups[index].held_bytes() > 0);
+            let open = self.groups.iter().filter(|group| group.files() > 0).count();
+            if let Some(index) = held {
+                self.write_held(index).await?;
+            } else if open > 1 {
+                let index = largest(&self.groups, Group::buffer_bytes).expect("a group");
+                self.flush(index).await?;
+            } else {
+                break;
             }
         }
-        for (index, parts) in extend {
-            self.add_file(index, &parts).await?;
-        }
-        for index in flush.into_iter().rev() {
-            self.flush(index).await?;
+        Ok(())
+    }
+
+    /// Write the held rows of the group at `index` to its open fragment, in
+    /// merged chunks of at most [`MERGE_BYTES`]. The fragment stays open
+    /// for the next rows. It closes at [`WriteOptions::target_fragment_bytes`],
+    /// and the rows after it go to a new fragment of the group.
+    async fn write_held(&mut self, index: usize) -> Result<()> {
+        let target = self.options.target_fragment_bytes;
+        let mut held: VecDeque<(RecordBatch, usize)> = self.groups[index].take_held().into();
+        self.prepare_files(index, &held).await?;
+        while !held.is_empty() {
+            // A chunk does not pass the size of the fragment.
+            let room = target.saturating_sub(self.groups[index].written_bytes());
+            let limit = MERGE_BYTES.min(room);
+            let mut chunk = Vec::new();
+            let mut bytes = 0;
+            while let Some(&(_, size)) = held.front() {
+                if !chunk.is_empty() && bytes + size > limit {
+                    break;
+                }
+                let (batch, size) = held.pop_front().expect("a held batch");
+                chunk.push(batch);
+                bytes += size;
+            }
+            self.groups[index].send(&chunk, bytes).await?;
+            if self.groups[index].written_bytes() >= target {
+                self.close_fragment(index).await?;
+                // The next fragment gets only the columns of its own rows.
+                self.groups[index].reset_names(held.iter().map(|(batch, _)| batch));
+                self.prepare_files(index, &held).await?;
+            }
         }
         Ok(())
+    }
+
+    /// Give the data files of the group at `index` the columns that its
+    /// `held` rows need, in one new data file: new top-level columns and new
+    /// struct children. Closes the fragment first when a column changed in
+    /// another way, or when the fragment can get no more data files.
+    async fn prepare_files(
+        &mut self,
+        index: usize,
+        held: &VecDeque<(RecordBatch, usize)>,
+    ) -> Result<()> {
+        if held.is_empty() {
+            return Ok(());
+        }
+        let group = &self.groups[index];
+        let parts = match group.missing_parts(|name| self.staged.field(name)) {
+            Some(parts) if parts.is_empty() => return Ok(()),
+            Some(parts) if group.files() < MAX_FILES => parts,
+            _ => {
+                self.close_fragment(index).await?;
+                self.groups[index].reset_names(held.iter().map(|(batch, _)| batch));
+                let names = self.groups[index].names();
+                let fields = names.iter().map(|name| self.staged.field(name).cloned());
+                let fields = fields.collect::<Option<Vec<_>>>();
+                fields.ok_or_else(|| Error::InvalidTable("no staged field".into()))?
+            }
+        };
+        self.add_file(index, &parts).await
     }
 
     /// Open a data file with the fields `parts` for the group at `index`.
@@ -371,7 +430,7 @@ impl NdWriter {
         self.evolve().await?;
         let (schema, projected) = self.staged.project(parts)?;
         // The first file of a group has most columns and gets the full buffer.
-        let buffer = match self.groups[index].columns() {
+        let buffer = match self.groups[index].files() {
             0 => self.options.write_buffer_bytes,
             _ => (parts.len() * EXTRA_COLUMN_BUFFER).min(self.options.write_buffer_bytes),
         };
@@ -385,16 +444,27 @@ impl NdWriter {
         self.groups[index].add_file(stream, schema).await
     }
 
-    /// End the fragment of the group at `index` and remove the group. Its
-    /// data files complete in the background. Wait for the oldest fragment
-    /// when too many complete.
-    async fn flush(&mut self, index: usize) -> Result<()> {
-        let group = self.groups.remove(index);
-        tracing::debug!(bytes = group.bytes(), "close a fragment");
-        self.pending.push_back(group.close());
+    /// End the fragment of the group at `index`. Its data files complete
+    /// in the background. Wait for the oldest fragment when too many
+    /// complete. The group keeps its held rows.
+    async fn close_fragment(&mut self, index: usize) -> Result<()> {
+        let Some(task) = self.groups[index].close_files() else {
+            return Ok(());
+        };
+        tracing::debug!("close a fragment");
+        self.pending.push_back(task);
         while self.pending.len() > self.options.write_parallelism.max(1) {
             self.wait_oldest().await?;
         }
+        Ok(())
+    }
+
+    /// Write all rows of the group at `index`, close its fragment and
+    /// remove the group.
+    async fn flush(&mut self, index: usize) -> Result<()> {
+        self.write_held(index).await?;
+        self.close_fragment(index).await?;
+        self.groups.remove(index);
         Ok(())
     }
 

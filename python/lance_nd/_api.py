@@ -190,6 +190,7 @@ def create(
     exclusive: bool = False,
     max_group_variables: int | None = None,
     max_open_groups: int | None = None,
+    memory_limit: int | None = None,
 ) -> Writer:
     """A writer for a new table. ``mode`` is "create" or "overwrite".
 
@@ -228,7 +229,10 @@ def create(
     fragments open, and above it closes its largest fragment. The table
     thus does not keep the order of the datasets. Use ``max_open_groups=1``
     to keep the order. A fragment closes when its datasets reach
-    ``target_fragment_bytes`` (default 128 MiB) in memory.
+    ``target_fragment_bytes`` (default 128 MiB) in memory. The writer holds
+    datasets in memory up to ``memory_limit`` (default 512 MiB), with the
+    write buffers of its open fragments, so that it writes the new
+    variables of many datasets in one data file.
     ``write_parallelism`` (default 4) closed fragments complete at the same
     time.
     """
@@ -245,6 +249,7 @@ def create(
         exclusive,
         max_group_variables,
         max_open_groups,
+        memory_limit,
     )
     return Writer(native)
 
@@ -259,6 +264,7 @@ def append(
     exclusive: bool = False,
     max_group_variables: int | None = None,
     max_open_groups: int | None = None,
+    memory_limit: int | None = None,
 ) -> Writer:
     """A writer that appends to an existing table. See :func:`create` for
     the fragment options, ``casting``, ``storage_options``,
@@ -273,6 +279,7 @@ def append(
         exclusive,
         max_group_variables,
         max_open_groups,
+        memory_limit,
     )
     return Writer(native)
 

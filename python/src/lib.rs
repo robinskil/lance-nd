@@ -127,6 +127,7 @@ impl Writer {
         exclusive = false,
         max_group_variables = None,
         max_open_groups = None,
+        memory_limit = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn create(
@@ -143,6 +144,7 @@ impl Writer {
         exclusive: bool,
         max_group_variables: Option<usize>,
         max_open_groups: Option<usize>,
+        memory_limit: Option<usize>,
     ) -> PyResult<Self> {
         let mode = match mode {
             "create" => WriteMode::Create,
@@ -165,6 +167,7 @@ impl Writer {
                 max_group_variables: max_group_variables
                     .unwrap_or(WriteOptions::default().max_group_variables),
                 max_open_groups: max_open_groups.unwrap_or(WriteOptions::default().max_open_groups),
+                memory_limit: memory_limit.unwrap_or(WriteOptions::default().memory_limit),
                 ..Default::default()
             },
             target_fragment_bytes,
@@ -189,6 +192,7 @@ impl Writer {
         exclusive = false,
         max_group_variables = None,
         max_open_groups = None,
+        memory_limit = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn append(
@@ -202,6 +206,7 @@ impl Writer {
         exclusive: bool,
         max_group_variables: Option<usize>,
         max_open_groups: Option<usize>,
+        memory_limit: Option<usize>,
     ) -> PyResult<Self> {
         let options = fragment_options(
             WriteOptions {
@@ -212,6 +217,7 @@ impl Writer {
                 max_group_variables: max_group_variables
                     .unwrap_or(WriteOptions::default().max_group_variables),
                 max_open_groups: max_open_groups.unwrap_or(WriteOptions::default().max_open_groups),
+                memory_limit: memory_limit.unwrap_or(WriteOptions::default().memory_limit),
                 ..Default::default()
             },
             target_fragment_bytes,

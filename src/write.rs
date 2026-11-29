@@ -90,6 +90,13 @@ pub struct WriteOptions {
     /// The most fragments that [`crate::NdWriter`] keeps open at the same
     /// time. Above it, the writer closes its largest fragment.
     pub max_open_groups: usize,
+    /// The memory of [`crate::NdWriter`]: the rows that it holds and the
+    /// write buffers of its open data files. The writer holds rows until
+    /// this limit, so that it writes the new columns of many rows in one
+    /// data file. Above the limit it writes the group with the most held
+    /// rows, and then closes the fragment with the largest buffers. A row
+    /// is never split. The default is 512 MiB.
+    pub memory_limit: usize,
     /// Lance storage options, for example the credentials of an object
     /// store, see [`crate::StorageOptions`]. [`append()`] uses the options of its
     /// table when this is empty.
@@ -112,6 +119,7 @@ impl Default for WriteOptions {
             write_buffer_bytes: 32 << 20,
             max_group_variables: 64,
             max_open_groups: 16,
+            memory_limit: 512 << 20,
             storage_options: StorageOptions::new(),
         }
     }

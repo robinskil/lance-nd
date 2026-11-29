@@ -167,7 +167,9 @@ fragments of `target_fragment_bytes` on disk, with one data file each and
 without their deleted rows. A fragment without a fragment to merge with
 stays as it is. A compaction does not keep the row order.
 
-Each path is a stream. A writer holds about 32 MiB of rows from your stream
-and `write_buffer_bytes` (default 32 MiB) per open fragment. A compaction reads each fragment in
+Each path is a stream. A writer holds rows in memory up to `memory_limit`
+(default 512 MiB), together with the write buffers of its open fragments.
+It then writes the group with the most held rows, so the new variables and
+attribute keys of many rows go to one data file. A compaction reads each fragment in
 steps of about 64 MiB on disk. A widen reads each fragment in the batches of
 Lance.

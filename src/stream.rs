@@ -26,6 +26,8 @@ const MIN_COLUMN_BUFFER: u64 = 256 << 10;
 pub(crate) struct FragmentStream {
     sender: mpsc::Sender<RecordBatch>,
     task: JoinHandle<Result<Vec<Fragment>>>,
+    /// The bytes that Lance buffers for the file.
+    buffer: usize,
 }
 
 impl FragmentStream {
@@ -65,7 +67,11 @@ impl FragmentStream {
                 .await?;
             Ok(fragments)
         });
-        Self { sender, task }
+        Self {
+            sender,
+            task,
+            buffer: buffer as usize,
+        }
     }
 
     /// Add `batch` to the queue. Waits when the write is slower than the
@@ -79,6 +85,11 @@ impl FragmentStream {
         Err(Error::InvalidArgument(
             "a fragment write stopped before the end of its rows".to_string(),
         ))
+    }
+
+    /// The bytes that Lance buffers for the file before it writes pages.
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.buffer
     }
 
     /// End the stream. The task then completes the fragments.

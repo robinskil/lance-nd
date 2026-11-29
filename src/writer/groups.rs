@@ -403,7 +403,58 @@ pub(super) fn least_recent(groups: &[Group], eligible: impl Fn(&Group) -> bool) 
         .min_by_key(|&index| groups[index].last_row)
 }
 
+/// The index of the open fragment to close for memory: the most buffered
+/// bytes times the rows since its last row, as of row `now`. A busy
+/// fragment has few idle rows, so it rarely closes, and a small idle
+/// fragment frees little, so it closes after a large one.
+pub(super) fn costliest(groups: &[Group], now: u64) -> Option<usize> {
+    let candidates: Vec<(usize, usize, u64)> = (0..groups.len())
+        .filter(|&index| groups[index].files() > 0)
+        .map(|index| {
+            let group = &groups[index];
+            (index, group.buffer_bytes(), now - group.last_row)
+        })
+        .collect();
+    most_idle_memory(&candidates)
+}
+
+/// The index of `candidates`, each an index, its buffered bytes and its
+/// idle rows, with the most bytes times idle rows. A tie goes to the most
+/// idle one.
+fn most_idle_memory(candidates: &[(usize, usize, u64)]) -> Option<usize> {
+    let score = |&(_, bytes, idle): &(usize, usize, u64)| (bytes as u128 * u128::from(idle), idle);
+    candidates
+        .iter()
+        .max_by_key(|candidate| score(candidate))
+        .map(|&(index, _, _)| index)
+}
+
 /// The index of the group with the most `size`.
 pub(super) fn largest(groups: &[Group], size: impl Fn(&Group) -> usize) -> Option<usize> {
     (0..groups.len()).max_by_key(|&index| size(&groups[index]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_fragment_closes_last() {
+        // The busy fragment 0 has the most memory, but no idle rows.
+        let candidates = [(0, 100 << 20, 0), (1, 1 << 20, 50), (2, 8 << 20, 10)];
+        assert_eq!(most_idle_memory(&candidates), Some(2));
+    }
+
+    #[test]
+    fn a_large_idle_fragment_closes_before_a_small_older_one() {
+        let candidates = [(0, 1 << 10, 1000), (1, 32 << 20, 100)];
+        assert_eq!(most_idle_memory(&candidates), Some(1));
+    }
+
+    #[test]
+    fn a_tie_closes_the_most_idle_fragment() {
+        let candidates = [(0, 0, 5), (1, 0, 9)];
+        assert_eq!(most_idle_memory(&candidates), Some(1));
+        assert_eq!(most_idle_memory(&[]), None);
+    }
 }

@@ -173,11 +173,14 @@ stays as it is. A compaction does not keep the row order.
 
 Each path is a stream. A writer keeps its memory below `memory_limit`
 (default 512 MiB): the Arrow memory of the held rows and the rows that
-Lance buffers for the open data files. Each open fragment gets at most
-`memory_limit / max_open_groups` as Lance buffer. Above the limit, the
-writer first writes the group with the most held rows, so the new columns
-of many rows go to one data file. When no rows are held, it closes the
-fragment that got its last row the longest time ago. A group merges its
+Lance buffers for the open data files. All open fragments share this
+limit. A fragment can buffer up to `write_buffer_bytes` (default 128 MiB),
+at most a quarter of the limit, but counts only the rows it got. Above the
+limit, the writer first writes the group with the most held rows, so the
+new columns of many rows go to one data file. When no rows are held, it
+closes the fragment with the most buffered bytes times the rows since its
+last row: a busy fragment stays open, and a large idle one closes first.
+A group merges its
 small held batches into one batch of about 1 MiB. A low limit thus gives
 smaller pages, not smaller fragments, and Lance still compresses each
 column per page. A compaction reads each fragment in steps of about 64 MiB

@@ -79,10 +79,11 @@ pub struct WriteOptions {
     /// The most closed fragment files that [`crate::NdWriter`] completes at
     /// the same time.
     pub write_parallelism: usize,
-    /// The bytes in memory that Lance buffers for an open fragment of
+    /// The most bytes that Lance buffers for an open fragment of
     /// [`crate::NdWriter`] before it writes pages, or more for a fragment
-    /// of many columns. A fragment gets at most `memory_limit` divided by
-    /// `max_open_groups`.
+    /// of many columns, at most a quarter of `memory_limit`. Lance splits it
+    /// over the columns, so a larger buffer gives larger pages. A fragment
+    /// that gets few rows uses only what it gets. The default is 128 MiB.
     pub write_buffer_bytes: usize,
     /// The most variables of a fragment that gets new variables. A row with
     /// new variables joins an open fragment of [`crate::NdWriter`] only
@@ -118,7 +119,7 @@ impl Default for WriteOptions {
             exclusive: false,
             target_fragment_bytes: 128 << 20,
             write_parallelism: 4,
-            write_buffer_bytes: 32 << 20,
+            write_buffer_bytes: 128 << 20,
             max_group_variables: 64,
             max_open_groups: 16,
             memory_limit: 512 << 20,

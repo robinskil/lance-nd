@@ -17,8 +17,10 @@ use crate::write::FILE_VERSION;
 /// The batches that wait in the queue of a fragment stream.
 const QUEUE: usize = 2;
 
-/// The least bytes that Lance buffers per column of a fragment stream.
-const MIN_COLUMN_BUFFER: u64 = 256 << 10;
+/// The least bytes that Lance buffers per leaf column of a fragment stream.
+/// Lance splits its buffer evenly over the leaf columns, also the nested
+/// ones, so this keeps a page of a wide file large enough to compress well.
+const MIN_LEAF_BUFFER: u64 = 64 << 10;
 
 /// A task that writes the batches of a queue as Lance fragments. Lance
 /// writes a page when a column buffer is full, so the task holds about
@@ -41,8 +43,11 @@ impl FragmentStream {
         store_params: Option<ObjectStoreParams>,
         buffer_bytes: usize,
     ) -> Self {
-        // Lance splits the buffer over the columns: keep a useful page size.
-        let buffer = (buffer_bytes as u64).max(schema.fields().len() as u64 * MIN_COLUMN_BUFFER);
+        let leaves = projected
+            .fields_pre_order()
+            .filter(|field| field.children.is_empty())
+            .count();
+        let buffer = (buffer_bytes as u64).max(leaves as u64 * MIN_LEAF_BUFFER);
         let params = WriteParams {
             mode: WriteMode::Append,
             data_storage_version: Some(FILE_VERSION),

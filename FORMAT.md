@@ -134,7 +134,10 @@ it creates or overwrites a table. A reader rejects a table without the key,
 or with another version. A change of this format gets a new version.
 
 Version `2` has the layout of version `1`. In version `2`, a fragment can
-hold several pages of a variable that is absent in some of its rows. Lance 14
-and older cannot read such a fragment, so a reader on Lance 14 rejects
-version `2`. A reader of version `2` also reads version `1`. A writer sets a
-table of version `1` to version `2` before it adds or rewrites rows.
+hold several pages of a variable that is absent in some of its rows. A
+fragment can also hold several data files: a later file has the variables,
+attributes or struct children that the earlier files lack, with nulls for
+the rows before them. Lance 14 and older cannot read such fragments, so a
+reader on Lance 14 rejects version `2`. A reader of version `2` also reads
+version `1`. A writer sets a table of version `1` to version `2` before it
+adds or rewrites rows.

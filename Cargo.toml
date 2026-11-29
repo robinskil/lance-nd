@@ -2,7 +2,7 @@
 name = "lance-nd"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.98.0"
+rust-version = "1.95.0"
 description = "N-dimensional datasets stored in Lance, one dataset or chunk per row"
 license = "Apache-2.0"
 documentation = "https://docs.rs/lance-nd"
@@ -21,9 +21,9 @@ azure = ["lance/azure"]
 arrow = { version = "59", default-features = false }
 chrono = { version = "0.4", default-features = false }
 futures = "0.3"
-lance = { git = "https://github.com/lance-format/lance", tag = "v15.1.0-beta.2", default-features = false }
-lance-core = { git = "https://github.com/lance-format/lance", tag = "v15.1.0-beta.2" }
-lance-file = { git = "https://github.com/lance-format/lance", tag = "v15.1.0-beta.2" }
+lance = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1", default-features = false }
+lance-core = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1" }
+lance-file = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1" }
 nd-arrow-array = { version = "0.6", default-features = false, features = ["arrow-59"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }

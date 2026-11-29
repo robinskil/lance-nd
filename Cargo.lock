@@ -2319,8 +2319,8 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -3145,8 +3145,8 @@ dependencies = [
 
 [[package]]
 name = "lance"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -3220,8 +3220,8 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -3244,8 +3244,8 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -3255,8 +3255,8 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -3293,8 +3293,8 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3324,8 +3324,8 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3351,8 +3351,8 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3361,8 +3361,8 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -3396,8 +3396,8 @@ dependencies = [
 
 [[package]]
 name = "lance-file"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -3427,8 +3427,8 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -3499,8 +3499,8 @@ dependencies = [
 
 [[package]]
 name = "lance-index-core"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3523,8 +3523,8 @@ dependencies = [
 
 [[package]]
 name = "lance-io"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3566,8 +3566,8 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -3584,8 +3584,8 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "argminmax",
  "arrow-array",
@@ -3600,8 +3600,8 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3663,8 +3663,8 @@ dependencies = [
 
 [[package]]
 name = "lance-select"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -3678,8 +3678,8 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3718,8 +3718,8 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -3763,8 +3763,8 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "15.1.0-beta.2"
-source = "git+https://github.com/lance-format/lance?tag=v15.1.0-beta.2#fc8f59e53233a46f0d73604d66254142802389c9"
+version = "15.0.0-rc.1"
+source = "git+https://github.com/lance-format/lance?tag=v15.0.0-rc.1#2e7eb3156b2fd962352a41d62e24a80369f0724a"
 dependencies = [
  "frostem",
  "icu_segmenter",

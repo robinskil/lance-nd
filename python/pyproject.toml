@@ -4,14 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "lance_nd"
-version = "0.4.0"
+version = "0.5.0"
 description = "Store xarray datasets as N-dimensional Arrow arrays in Lance"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = [
     "h5netcdf[h5py]>=1.1",
-    "nd-arrow-array[arrow,xarray]>=0.5,<0.6",
+    "nd-arrow-array[arrow,xarray]>=0.6,<0.7",
     "netCDF4>=1.6",
     "numpy>=1.24",
     "pyarrow>=14",

@@ -2,7 +2,7 @@
 //! to it and its data files. The rule of [`crate::group`] selects the
 //! group of a row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
@@ -13,8 +13,12 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::group::{best_group, is_variable};
-use crate::schema::conform_batch;
+use crate::schema::{conform_batch, merge_field};
 use crate::stream::FragmentStream;
+
+/// The size in memory of the small held batches that a group merges into
+/// one batch.
+const MERGE_HELD_BYTES: usize = 1 << 20;
 
 /// The most data files of one fragment. Each open file has its own write
 /// buffer, and a read opens each file of the columns that it needs.
@@ -37,6 +41,14 @@ pub(super) struct Group {
     /// The rows that the writer holds, with their sizes in memory.
     held: Vec<(RecordBatch, usize)>,
     held_bytes: usize,
+    /// The Arrow memory of the held batches: with their offsets, buffer
+    /// capacity and the fixed cost of each array.
+    held_memory: usize,
+    /// The number of held batches that are merged or large. The batches
+    /// after them are small and wait for a merge.
+    merged: usize,
+    /// The count of rows of the writer when the group got its last row.
+    last_row: u64,
 }
 
 /// A data file that takes rows.
@@ -44,6 +56,16 @@ struct OpenFile {
     stream: FragmentStream,
     /// The columns of the file.
     schema: SchemaRef,
+    /// The Arrow memory of all rows sent to the file.
+    sent: usize,
+}
+
+impl OpenFile {
+    /// The bytes that Lance buffers for the file: at most the rows sent to
+    /// it, and at most its buffer size.
+    fn buffered(&self) -> usize {
+        self.sent.min(self.stream.buffer_bytes())
+    }
 }
 
 impl Group {
@@ -57,17 +79,14 @@ impl Group {
         self.written_bytes
     }
 
-    /// The size in memory of the held rows.
-    pub fn held_bytes(&self) -> usize {
-        self.held_bytes
+    /// The Arrow memory of the held rows, which the memory limit counts.
+    pub fn held_memory(&self) -> usize {
+        self.held_memory
     }
 
     /// The bytes that Lance buffers for the data files.
     pub fn buffer_bytes(&self) -> usize {
-        self.files
-            .iter()
-            .map(|file| file.stream.buffer_bytes())
-            .sum()
+        self.files.iter().map(OpenFile::buffered).sum()
     }
 
     /// The number of data files.
@@ -95,16 +114,47 @@ impl Group {
         self.files.len() + pending < MAX_FILES
     }
 
-    /// Hold `batch` of `bytes` in memory until the writer writes it.
-    pub fn hold(&mut self, batch: RecordBatch, bytes: usize) {
+    /// Hold `batch` of `bytes` in memory until the writer writes it. `row`
+    /// is the count of rows of the writer after `batch`.
+    pub fn hold(&mut self, batch: RecordBatch, bytes: usize, row: u64) -> Result<()> {
+        self.last_row = row;
         self.add_names(&batch);
+        self.held_memory += batch.get_array_memory_size();
         self.held.push((batch, bytes));
         self.held_bytes += bytes;
+        self.merge_small()
+    }
+
+    /// Merge the small held batches after the last merge into one batch,
+    /// when they reach [`MERGE_HELD_BYTES`]. Each small batch has a fixed
+    /// cost per array and its own schema, which a merge removes.
+    fn merge_small(&mut self) -> Result<()> {
+        let small = &self.held[self.merged..];
+        let bytes: usize = small.iter().map(|(_, bytes)| bytes).sum();
+        if bytes < MERGE_HELD_BYTES {
+            return Ok(());
+        }
+        if small.len() > 1 {
+            let schema = union_schema(small.iter().map(|(batch, _)| batch))?;
+            let parts = small
+                .iter()
+                .map(|(batch, _)| conform_batch(batch, &schema))
+                .collect::<Result<Vec<_>>>()?;
+            let merged = concat_batches(&schema, &parts)?;
+            let freed: usize = small.iter().map(|(b, _)| b.get_array_memory_size()).sum();
+            self.held_memory = self.held_memory - freed + merged.get_array_memory_size();
+            self.held.truncate(self.merged);
+            self.held.push((merged, bytes));
+        }
+        self.merged = self.held.len();
+        Ok(())
     }
 
     /// The held rows. The group then holds none.
     pub fn take_held(&mut self) -> Vec<(RecordBatch, usize)> {
         self.held_bytes = 0;
+        self.held_memory = 0;
+        self.merged = 0;
         std::mem::take(&mut self.held)
     }
 
@@ -131,16 +181,23 @@ impl Group {
     /// lack: new top-level columns, or new children of a struct that they
     /// have. The rows in the data files get nulls in the new file.
     pub async fn add_file(&mut self, mut stream: FragmentStream, schema: SchemaRef) -> Result<()> {
+        let mut sent = 0;
         if self.rows > 0 {
             let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
             let empty = Arc::new(Schema::empty());
             let rows = RecordBatch::try_new_with_options(empty, Vec::new(), &options)?;
-            stream.send(conform_batch(&rows, &schema)?).await?;
+            let nulls = conform_batch(&rows, &schema)?;
+            sent = nulls.get_array_memory_size();
+            stream.send(nulls).await?;
         }
         for field in schema.fields() {
             self.written.insert(field.name().clone());
         }
-        self.files.push(OpenFile { stream, schema });
+        self.files.push(OpenFile {
+            stream,
+            schema,
+            sent,
+        });
         Ok(())
     }
 
@@ -157,6 +214,7 @@ impl Group {
                 1 => parts.into_iter().next().expect("one part"),
                 _ => concat_batches(&file.schema, &parts)?,
             };
+            file.sent += merged.get_array_memory_size();
             file.stream.send(merged).await?;
         }
         self.rows += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
@@ -317,6 +375,32 @@ fn missing(written: &[&Field], staged: &Field) -> Option<Option<Field>> {
                 .with_data_type(DataType::Struct(parts.into())),
         )),
     }
+}
+
+/// The union of the fields of `batches`, with the children of each struct.
+fn union_schema<'a>(batches: impl Iterator<Item = &'a RecordBatch>) -> Result<SchemaRef> {
+    let mut fields: Vec<Field> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for batch in batches {
+        for field in batch.schema().fields() {
+            match at.get(field.name()) {
+                Some(&index) => fields[index] = merge_field(&fields[index], field, field.name())?,
+                None => {
+                    at.insert(field.name().clone(), fields.len());
+                    fields.push(field.as_ref().clone());
+                }
+            }
+        }
+    }
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+/// The index of the `eligible` group that got its last row the longest
+/// time ago.
+pub(super) fn least_recent(groups: &[Group], eligible: impl Fn(&Group) -> bool) -> Option<usize> {
+    (0..groups.len())
+        .filter(|&index| eligible(&groups[index]))
+        .min_by_key(|&index| groups[index].last_row)
 }
 
 /// The index of the group with the most `size`.

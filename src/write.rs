@@ -40,7 +40,8 @@ pub enum WriteMode {
 pub struct WriteOptions {
     /// How [`write()`] treats an existing table. [`append()`] ignores it.
     pub mode: WriteMode,
-    /// Most rows that a writer encodes as one group.
+    /// Most rows that a writer encodes as one group. A group also ends after
+    /// 64 runs of rows with other variables.
     pub max_rows_per_group: usize,
     /// Most nd values that a writer encodes as one group. A group ends after
     /// the row that reaches it. A writer holds one group in memory, so the
@@ -80,7 +81,8 @@ pub struct WriteOptions {
     pub write_parallelism: usize,
     /// The bytes in memory that Lance buffers for an open fragment of
     /// [`crate::NdWriter`] before it writes pages, or more for a fragment
-    /// of many columns.
+    /// of many columns. A fragment gets at most `memory_limit` divided by
+    /// `max_open_groups`.
     pub write_buffer_bytes: usize,
     /// The most variables of a fragment that gets new variables. A row with
     /// new variables joins an open fragment of [`crate::NdWriter`] only
@@ -235,19 +237,32 @@ pub(crate) fn prepare_batch(
     conform_batch(&batch, &Arc::new(schema))
 }
 
+/// The most runs of rows with other variables in one group. Each run
+/// becomes its own batch, with a fixed cost per array and its own schema,
+/// so rows whose variables alternate end a group early.
+const MAX_RUNS_PER_GROUP: usize = 64;
+
 /// The next rows for one commit, or `None` at the end of the stream.
 pub(crate) async fn next_group(
     rows: &mut (impl Stream<Item = Result<NdRecordBatch>> + Unpin),
     options: &WriteOptions,
 ) -> Result<Option<Vec<NdRecordBatch>>> {
-    let mut group = Vec::new();
+    let mut group: Vec<NdRecordBatch> = Vec::new();
     let mut values = 0;
-    while group.len() < options.max_rows_per_group.max(1) && values < options.max_values_per_group {
+    let mut runs = 0;
+    while group.len() < options.max_rows_per_group.max(1)
+        && values < options.max_values_per_group
+        && runs < MAX_RUNS_PER_GROUP
+    {
         let Some(row) = rows.next().await else {
             break;
         };
         let row = row?;
         values += row.columns().iter().map(|c| c.len()).sum::<usize>();
+        let new_run = group
+            .last()
+            .is_none_or(|last| last.schema() != row.schema());
+        runs += usize::from(new_run);
         group.push(row);
     }
     Ok((!group.is_empty()).then_some(group))

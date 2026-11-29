@@ -149,14 +149,18 @@ row for a writer and a set of small fragments for a compaction:
 
 The global attributes and the stats columns do not count as variables.
 
-A writer streams each row to the open fragment of its group. A fragment
-that gets new variables (rule 3) or new attribute keys gets a new data file
-for them, with nulls for its earlier rows. A fragment has at most 8 data files. A writer
-keeps up to `max_open_groups` (default 16) fragments open, and above it
-closes its largest fragment. The table thus does not keep the row order.
-Set `max_open_groups` to 1 to keep the row order. A fragment closes when
-its rows reach `target_fragment_bytes` (default 128 MiB) in memory. The
-fragments are smaller on disk, as Lance compresses them.
+A writer holds the rows of each group in memory and writes them to the
+open fragment of the group. A fragment that gets new variables (rule 3) or
+new attribute keys gets one new data file for the new columns of the rows
+that it writes, with nulls for its earlier rows. A fragment has at most 8
+data files. A fragment closes when its rows reach `target_fragment_bytes`
+(default 128 MiB) in memory. The fragments are smaller on disk, as Lance
+compresses them.
+
+A writer keeps up to `max_open_groups` (default 16) fragments open. Above
+it, the writer closes the group that got its last row the longest time
+ago, so a busy group keeps its fragment. The table thus does not keep the
+row order. Set `max_open_groups` to 1 to keep the row order.
 
 A compaction plans with the fragment list only: the variables and the size
 on disk of each fragment. It reads no data for the plan. A fragment is small
@@ -167,9 +171,14 @@ fragments of `target_fragment_bytes` on disk, with one data file each and
 without their deleted rows. A fragment without a fragment to merge with
 stays as it is. A compaction does not keep the row order.
 
-Each path is a stream. A writer holds rows in memory up to `memory_limit`
-(default 512 MiB), together with the write buffers of its open fragments.
-It then writes the group with the most held rows, so the new variables and
-attribute keys of many rows go to one data file. A compaction reads each fragment in
-steps of about 64 MiB on disk. A widen reads each fragment in the batches of
-Lance.
+Each path is a stream. A writer keeps its memory below `memory_limit`
+(default 512 MiB): the Arrow memory of the held rows and the rows that
+Lance buffers for the open data files. Each open fragment gets at most
+`memory_limit / max_open_groups` as Lance buffer. Above the limit, the
+writer first writes the group with the most held rows, so the new columns
+of many rows go to one data file. When no rows are held, it closes the
+fragment that got its last row the longest time ago. A group merges its
+small held batches into one batch of about 1 MiB. A low limit thus gives
+smaller pages, not smaller fragments, and Lance still compresses each
+column per page. A compaction reads each fragment in steps of about 64 MiB
+on disk. A widen reads each fragment in the batches of Lance.

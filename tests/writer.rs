@@ -1316,3 +1316,23 @@ async fn a_small_memory_limit_keeps_rows_correct() {
     let dataset = write_one_by_one(&uri(&dir), batches.clone(), &options).await;
     assert_eq!(read_all(&dataset).await.len(), 30);
 }
+
+#[tokio::test]
+async fn a_new_group_closes_the_least_recently_used_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = WriteOptions {
+        max_open_groups: 2,
+        ..Default::default()
+    };
+    // `a` is busy and `b` is idle when `c` needs a slot: `b` closes, so all
+    // rows of `a` stay in one fragment.
+    let batches = ["a", "b", "a", "a", "c", "a"].map(station_var).to_vec();
+    let dataset = write_one_by_one(&uri(&dir), batches, &options).await;
+    let mut rows: Vec<Option<usize>> = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().physical_rows)
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [Some(1), Some(1), Some(4)]);
+}

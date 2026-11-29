@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 pub(crate) use self::commit::open_existing;
 use self::commit::{commit_rows, numbered, overwrite_operation, publish};
-use self::groups::{Group, MAX_FILES, choose, largest};
+use self::groups::{Group, MAX_FILES, choose, largest, least_recent};
 use self::staged::StagedSchema;
 use crate::cast::Casting;
 use crate::encode::{RowDecoder, encode_rows};
@@ -102,6 +102,8 @@ pub struct NdWriter {
     fragments: Vec<Fragment>,
     /// The error of a failed fragment write. `finish` then fails too.
     failed: Option<Arc<Error>>,
+    /// The count of rows that the writer has held.
+    rows: u64,
 }
 
 impl NdWriter {
@@ -139,6 +141,7 @@ impl NdWriter {
             pending: VecDeque::new(),
             fragments: Vec::new(),
             failed: None,
+            rows: 0,
         })
     }
 
@@ -167,6 +170,7 @@ impl NdWriter {
             pending: VecDeque::new(),
             fragments: Vec::new(),
             failed: None,
+            rows: 0,
         })
     }
 
@@ -319,7 +323,8 @@ impl NdWriter {
             Some(index) => index,
             None => self.new_group().await?,
         };
-        self.groups[index].hold(batch, bytes);
+        self.rows += batch.num_rows() as u64;
+        self.groups[index].hold(batch, bytes, self.rows)?;
         if self.groups[index].bytes() >= self.options.target_fragment_bytes {
             self.write_held(index).await?;
         }
@@ -327,35 +332,40 @@ impl NdWriter {
     }
 
     /// The index of a new group. Above the limit of groups, the writer
-    /// first writes and closes its largest group.
+    /// first writes and closes the group that got its last row the longest
+    /// time ago, so that a busy group keeps its fragment.
     async fn new_group(&mut self) -> Result<usize> {
         while self.groups.len() >= self.options.max_open_groups.max(1) {
-            let largest = largest(&self.groups, Group::bytes).expect("a group");
-            self.flush(largest).await?;
+            let idle = least_recent(&self.groups, |_| true).expect("a group");
+            self.flush(idle).await?;
         }
         self.groups.push(Group::default());
         Ok(self.groups.len() - 1)
     }
 
-    /// The memory of the writer: the held rows and the Lance buffers.
+    /// The memory of the writer: the Arrow memory of the held rows and the
+    /// Lance buffers.
     fn memory(&self) -> usize {
-        let group = |group: &Group| group.held_bytes() + group.buffer_bytes();
+        let group = |group: &Group| group.held_memory() + group.buffer_bytes();
         self.groups.iter().map(group).sum()
     }
 
     /// Write held rows, and then close fragments, until the memory of the
-    /// writer is within [`WriteOptions::memory_limit`]. One fragment always
-    /// stays open, so that a small limit does not close a fragment per row.
+    /// writer is within [`WriteOptions::memory_limit`]. A write of the most
+    /// held rows frees the most memory without a close. Then the fragment
+    /// that got its last row the longest time ago closes. One fragment
+    /// always stays open, so that a small limit does not close a fragment
+    /// per row.
     async fn keep_within_limit(&mut self) -> Result<()> {
         while self.memory() > self.options.memory_limit {
-            let held = largest(&self.groups, Group::held_bytes)
-                .filter(|&index| self.groups[index].held_bytes() > 0);
+            let held = largest(&self.groups, Group::held_memory)
+                .filter(|&index| self.groups[index].held_memory() > 0);
             let open = self.groups.iter().filter(|group| group.files() > 0).count();
             if let Some(index) = held {
                 self.write_held(index).await?;
             } else if open > 1 {
-                let index = largest(&self.groups, Group::buffer_bytes).expect("a group");
-                self.flush(index).await?;
+                let idle = least_recent(&self.groups, |group| group.files() > 0);
+                self.flush(idle.expect("an open fragment")).await?;
             } else {
                 break;
             }
@@ -429,10 +439,13 @@ impl NdWriter {
     async fn add_file(&mut self, index: usize, parts: &[FieldRef]) -> Result<()> {
         self.evolve().await?;
         let (schema, projected) = self.staged.project(parts)?;
-        // The first file of a group has most columns and gets the full buffer.
+        // Each open fragment gets its share of the memory limit. The first
+        // file of a fragment has most columns and gets the full share.
+        let share = self.options.memory_limit / self.options.max_open_groups.max(1);
+        let full = self.options.write_buffer_bytes.min(share.max(1));
         let buffer = match self.groups[index].files() {
-            0 => self.options.write_buffer_bytes,
-            _ => (parts.len() * EXTRA_COLUMN_BUFFER).min(self.options.write_buffer_bytes),
+            0 => full,
+            _ => (parts.len() * EXTRA_COLUMN_BUFFER).min(full),
         };
         let stream = FragmentStream::open(
             self.uri.clone(),

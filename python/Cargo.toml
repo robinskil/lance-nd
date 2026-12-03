@@ -16,7 +16,7 @@ arrow = { version = "59", default-features = false, features = ["pyarrow"] }
 futures = "0.3"
 lance-nd = { path = "..", features = ["aws", "azure", "gcp"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
-lance = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1", default-features = false }
-lance-datafusion = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1" }
+lance = { version = "15.0.0", default-features = false }
+lance-datafusion = "15.0.0"
 nd-arrow-array = { version = "0.6", default-features = false, features = ["arrow-59"] }
 pyo3 = { version = "0.29", features = ["abi3-py310"] }

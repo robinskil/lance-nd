@@ -21,9 +21,9 @@ azure = ["lance/azure"]
 arrow = { version = "59", default-features = false }
 chrono = { version = "0.4", default-features = false }
 futures = "0.3"
-lance = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1", default-features = false }
-lance-core = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1" }
-lance-file = { git = "https://github.com/lance-format/lance", tag = "v15.0.0-rc.1" }
+lance = { version = "15.0.0", default-features = false }
+lance-core = "15.0.0"
+lance-file = "15.0.0"
 nd-arrow-array = { version = "0.6", default-features = false, features = ["arrow-59"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }

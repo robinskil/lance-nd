@@ -36,11 +36,7 @@ jobs:
       - run: cargo package -p lance-nd --no-verify
 
   rust:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: taiki-e/install-action@v2

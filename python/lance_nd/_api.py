@@ -1,5 +1,7 @@
 """Create, append to and open lance-nd tables."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from types import TracebackType
 from typing import Any, TypeGuard
@@ -35,7 +37,7 @@ def _text(value: Any) -> Any:
     return value
 
 
-def _has_bytes(var: xr.Variable) -> bool:
+def _has_bytes(var: xr.Variable[Any, Any, Any]) -> bool:
     """``True`` for a byte array, or an object array that holds ``bytes``."""
     if var.dtype.kind == "S":
         return True
@@ -44,7 +46,7 @@ def _has_bytes(var: xr.Variable) -> bool:
 
 def _bytes_as_text(ds: xr.Dataset) -> xr.Dataset:
     """``ds`` with byte variables and attributes as text, which nd-arrow-array stores."""
-    owners: list[xr.Dataset | xr.Variable] = [ds, *ds.variables.values()]
+    owners: list[xr.Dataset | xr.Variable[Any, Any, Any]] = [ds, *ds.variables.values()]
     byte_names = [name for name, var in ds.variables.items() if _has_bytes(var)]
     has_bytes = bool(byte_names) or any(
         _text(value) is not value for owner in owners for value in owner.attrs.values()
@@ -73,7 +75,7 @@ def _is_empty(value: object) -> bool:
 
 def _without_empty_attrs(ds: xr.Dataset) -> xr.Dataset:
     """``ds`` without empty array attributes, which hold no value."""
-    owners: list[xr.Dataset | xr.Variable] = [ds, *ds.variables.values()]
+    owners: list[xr.Dataset | xr.Variable[Any, Any, Any]] = [ds, *ds.variables.values()]
     if not any(_is_empty(value) for owner in owners for value in owner.attrs.values()):
         return ds
     ds = ds.copy(deep=False)

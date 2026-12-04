@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "lance-nd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arrow",
  "chrono",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "lance-nd-python"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arrow",
  "futures",

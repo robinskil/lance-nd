@@ -53,7 +53,7 @@ such as one xarray dataset.
 
 ```toml
 [dependencies]
-lance-nd = "0.5"
+lance-nd = "0.6"
 nd-arrow-array = "0.6"
 ```
 
@@ -140,6 +140,11 @@ lance-nd 0.5 uses Lance 15 and writes table format 2. It reads tables of
 format 1, and sets a table to format 2 when it adds or rewrites rows. lance-nd
 0.4 and older use Lance 14, which cannot read each fragment of format 2, so
 they reject a table of format 2.
+
+lance-nd 0.6 uses Lance 15 and creates tables with Lance file version 2.3,
+with pcodec for floating point values. It keeps the file version of an
+existing table. lance-nd 0.5 can read the tables of 0.6. Do not append to
+a table of 0.6 with lance-nd 0.5: it writes data files of file version 2.2.
 
 A writer and a compaction put members in groups by one rule. A member is a
 row for a writer and a set of small fragments for a compaction:

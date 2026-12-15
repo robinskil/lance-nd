@@ -58,6 +58,9 @@ Older rows read the new fields as null, so as absent.
 
 Nested fields need Lance file version 2.2 or later.
 A writer must create the table with file version 2.2 or later.
+This release creates tables with file version 2.3, which pcodec needs.
+A table keeps its file version: an append or a compaction writes data files
+of the file version of the table.
 
 ## 5. Identity of rows
 
@@ -74,19 +77,24 @@ append uses the encoding of the column.
 | Key | Field | Values |
 |---|---|---|
 | `lance-encoding:structural-encoding` | top-level column | `miniblock`, `fullzip` |
-| `lance-encoding:compression` | each leaf field | `none`, `lz4`, `zstd` |
-| `lance-encoding:compression-level` | each leaf field | integer, for `zstd` |
+| `lance-encoding:compression` | each leaf field | `none`, `lz4`, `zstd`, `pcodec` |
+| `lance-encoding:compression-level` | each leaf field | integer, for `zstd` and `pcodec` |
 | `lance-encoding:bss` | each leaf field | `off`, `on`, `auto` |
 | `lance-encoding:rle-threshold` | each leaf field | 0.0 to 1.0 |
 
 A leaf field is a field that is not a struct or a list, for example the
-`item` field of `values`. Each leaf of a column gets the same keys.
+`item` field of `values`. Each leaf of a column gets the same keys, with one
+exception: `pcodec` and its level go only to leaves of a floating point
+type. The other leaves get no compression key, so Lance selects their
+encoding. `pcodec` needs file version 2.3.
 
 The column defaults are table schema metadata keys. Each key is the prefix
 `lance_nd.column_defaults.` plus one key of the table above, for example
 `lance_nd.column_defaults.lance-encoding:compression = zstd`. A writer
 gives the defaults to each column that it adds. Options for one column
 override the defaults. A column keeps its encoding when the defaults change.
+A new table without a compression in its defaults gets
+`lance_nd.column_defaults.lance-encoding:compression = pcodec`.
 
 A reader removes the `lance-encoding:` keys from the arrays and attributes
 that it returns.

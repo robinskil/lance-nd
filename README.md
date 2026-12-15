@@ -42,6 +42,9 @@ such as one xarray dataset.
 - Rows can have different variables. New variables and attributes extend
   the table schema.
 - Optional per-row stats let a scan skip rows on value filters.
+- New tables compress floating point values with pcodec, on Lance file
+  version 2.3. In a test on ocean data, the table got about 4 times
+  smaller than without compression.
 - A variable can get a wider type, for example `Float32` to `Float64`. Only
   that column is written again, also in a table with thousands of variables.
 - Tables live on local disk, S3, Google Cloud Storage or Azure.

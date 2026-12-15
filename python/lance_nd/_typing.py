@@ -23,10 +23,15 @@ ArrowData = Union[ArrowStream, ArrowArray]
 
 
 class ColumnOptions(TypedDict, total=False):
-    """Encoding options of one column. A missing key keeps the Lance default."""
+    """Encoding options of one column. A missing key keeps the Lance default.
 
-    compression: Literal["none", "lz4", "zstd"]
-    #: Only with compression "zstd".
+    A new table without a compression in its column defaults gets "pcodec".
+    "pcodec" compresses floating point values only, and needs Lance file
+    version 2.3. Other values keep the encoding that Lance selects.
+    """
+
+    compression: Literal["none", "lz4", "zstd", "pcodec"]
+    #: Only with compression "zstd" (Lance default 3) or "pcodec" (0 to 12, Lance default 8).
     compression_level: int
     byte_stream_split: Literal["off", "on", "auto"]
     rle_threshold: float

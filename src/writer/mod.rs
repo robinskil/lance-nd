@@ -15,6 +15,7 @@ use lance::Dataset;
 use lance::dataset::CommitBuilder;
 use lance::dataset::transaction::Transaction;
 use lance::table::format::Fragment;
+use lance_file::version::LanceFileVersion;
 use nd_arrow_array::NdRecordBatch;
 use nd_arrow_array::extension::{GLOBAL_ATTRIBUTES_FIELD, is_global_attributes_field};
 use tokio::task::JoinHandle;
@@ -34,8 +35,8 @@ use crate::store::store_params;
 use crate::stream::FragmentStream;
 use crate::widen::{commit_schema, promotions, widen_all};
 use crate::write::{
-    FILE_VERSION, WriteMode, WriteOptions, next_group, prepare_batch, table_defaults,
-    table_has_stats,
+    FILE_VERSION, WriteMode, WriteOptions, check_file_version, new_table_defaults, next_group,
+    prepare_batch, table_defaults, table_file_version, table_has_stats,
 };
 
 /// The most bytes in memory of the held rows that the writer merges into
@@ -94,6 +95,8 @@ pub struct NdWriter {
     /// then a detached version until `finish`.
     detached: bool,
     defaults: ColumnOptions,
+    /// The Lance file version of the data files.
+    file_version: LanceFileVersion,
     /// `true` when the rows get stats.
     stats: bool,
     options: WriteOptions,
@@ -137,7 +140,8 @@ impl NdWriter {
             detached: options.exclusive && existing.is_some(),
             base: existing,
             overwrite,
-            defaults: options.column_defaults.clone().unwrap_or_default(),
+            defaults: new_table_defaults(options.column_defaults.as_ref()),
+            file_version: FILE_VERSION,
             stats: options.stats,
             options: options.clone(),
             staged: StagedSchema::default(),
@@ -158,6 +162,11 @@ impl NdWriter {
             .ok_or_else(|| Error::TableNotFound(uri.to_string()))?;
         upgrade_format(&mut dataset).await?;
         let defaults = table_defaults(&dataset, options)?;
+        let file_version = table_file_version(&dataset);
+        check_file_version(
+            file_version,
+            std::iter::once(&defaults).chain(options.column_options.values()),
+        )?;
         let stats = table_has_stats(&dataset);
         let staged = StagedSchema::of(&dataset);
         Ok(Self {
@@ -167,6 +176,7 @@ impl NdWriter {
             base: Some(dataset),
             overwrite: false,
             defaults,
+            file_version,
             stats,
             options: options.clone(),
             staged,
@@ -457,6 +467,7 @@ impl NdWriter {
             projected,
             store_params(&self.options.storage_options),
             buffer,
+            self.file_version,
         );
         self.groups[index].add_file(stream, schema).await
     }
@@ -590,6 +601,7 @@ impl NdWriter {
                 let version = base.version().version;
                 let operation = overwrite_operation(numbered(fragments, 0), schema);
                 CommitBuilder::new(Arc::new(base))
+                    .with_storage_format(FILE_VERSION)
                     .with_detached(self.detached)
                     .execute(Transaction::new(version, operation, None))
                     .await?

@@ -26,6 +26,7 @@ use nd_arrow_array::extension::{VALUES_FIELD, is_nd_field};
 use crate::cast::{Casting, allowed, promote_type};
 use crate::error::{Error, Result};
 use crate::format::{check_format, upgrade_format};
+use crate::options::{ColumnOptions, column_defaults, with_default_compression};
 use crate::schema::fill_hidden_nulls;
 use crate::stats::stats_column;
 
@@ -58,9 +59,10 @@ pub(crate) async fn widen_all(
 ) -> Result<()> {
     check_format(dataset)?;
     let schema = Schema::from(dataset.schema());
+    let defaults = column_defaults(dataset)?;
     let mut columns = Vec::new();
     for (variable, to) in widenings {
-        columns.extend(widen_columns(&schema, variable, to)?);
+        columns.extend(widen_columns(&schema, variable, to, &defaults)?);
     }
     if columns.is_empty() {
         return Ok(());
@@ -73,8 +75,14 @@ pub(crate) async fn widen_all(
 }
 
 /// The old and new fields of `variable` and its stats for a widen to `to`.
-/// Empty when `to` is the type of `variable`.
-fn widen_columns(schema: &Schema, variable: &str, to: &DataType) -> Result<Vec<(Field, Field)>> {
+/// Empty when `to` is the type of `variable`. New values without a
+/// compression get the compression of `defaults`.
+fn widen_columns(
+    schema: &Schema,
+    variable: &str,
+    to: &DataType,
+    defaults: &ColumnOptions,
+) -> Result<Vec<(Field, Field)>> {
     let field = schema
         .field_with_name(variable)
         .ok()
@@ -91,7 +99,7 @@ fn widen_columns(schema: &Schema, variable: &str, to: &DataType) -> Result<Vec<(
             "cannot widen '{variable}' from {from} to {to}: some values could change"
         )));
     }
-    let mut columns = vec![(field.clone(), with_value_type(field, to))];
+    let mut columns = vec![(field.clone(), with_value_type(field, to, defaults))];
     if let Ok(stats) = schema.field_with_name(&stats_column(variable)) {
         columns.push((stats.clone(), map_children(stats, |_| to.clone())));
     }
@@ -145,10 +153,11 @@ fn map_children(field: &Field, retype: impl Fn(&Field) -> DataType) -> Field {
 }
 
 /// An nd column with values of type `to`.
-fn with_value_type(field: &Field, to: &DataType) -> Field {
+fn with_value_type(field: &Field, to: &DataType, defaults: &ColumnOptions) -> Field {
     map_children(field, |child| match child.data_type() {
         DataType::List(item) if child.name() == VALUES_FIELD => {
-            DataType::List(Arc::new(item.as_ref().clone().with_data_type(to.clone())))
+            let item = item.as_ref().clone().with_data_type(to.clone());
+            DataType::List(Arc::new(with_default_compression(item, defaults)))
         }
         other => other.clone(),
     })

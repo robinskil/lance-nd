@@ -247,14 +247,21 @@ mod tests {
         use futures::stream;
         use nd_arrow_array::{Dimensions, NdArrowArray, NdRecordBatch};
 
+        // No compression: the tests count on the size of the values on disk.
+        let uncompressed = crate::WriteOptions {
+            column_defaults: Some(
+                crate::ColumnOptions::default().with_compression(crate::Compression::None),
+            ),
+            ..Default::default()
+        };
         let options = if per_row {
             crate::WriteOptions {
                 max_rows_per_group: 1,
                 target_fragment_bytes: 1,
-                ..Default::default()
+                ..uncompressed
             }
         } else {
-            crate::WriteOptions::default()
+            uncompressed
         };
         let rows: Vec<_> = values
             .iter()

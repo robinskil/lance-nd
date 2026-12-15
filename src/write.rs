@@ -7,21 +7,55 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::Schema;
 use futures::{Stream, StreamExt};
 use lance::Dataset;
-use lance_file::version::LanceFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use nd_arrow_array::NdRecordBatch;
 
 use crate::cast::{Casting, cast_to};
 use crate::error::{Error, Result};
 use crate::format::add_format;
-use crate::options::{ColumnOptions, column_defaults, with_column_options};
+use crate::options::{ColumnOptions, Compression, column_defaults, with_column_options};
 use crate::schema::conform_batch;
 use crate::stats::{add_stats, has_stats};
 use crate::store::StorageOptions;
 use crate::writer::{NdWriter, open_existing};
 
 /// Lance file version for new tables. Version 2.2 can add nested fields,
-/// which new attribute keys need.
-pub(crate) const FILE_VERSION: LanceFileVersion = LanceFileVersion::V2_2;
+/// which new attribute keys need. Version 2.3 adds pcodec. An existing
+/// table keeps its file version.
+pub(crate) const FILE_VERSION: LanceFileVersion = LanceFileVersion::V2_3;
+
+/// The Lance file version of the data files of `dataset`.
+pub(crate) fn table_file_version(dataset: &Dataset) -> LanceFileVersion {
+    dataset
+        .manifest()
+        .data_storage_format
+        .lance_file_format()
+        .to_selector()
+}
+
+/// Fails when an option of `options` needs a newer file version than `version`.
+pub(crate) fn check_file_version<'a>(
+    version: LanceFileVersion,
+    options: impl IntoIterator<Item = &'a ColumnOptions>,
+) -> Result<()> {
+    if matches!(version.resolve(), ConcreteFileVersion::V2_3) {
+        return Ok(());
+    }
+    match options.into_iter().any(ColumnOptions::needs_v2_3) {
+        true => Err(Error::InvalidArgument(format!(
+            "pcodec needs Lance file version 2.3, the table has {version}"
+        ))),
+        false => Ok(()),
+    }
+}
+
+/// The column defaults of a new table: `defaults`, with
+/// [`Compression::DEFAULT`] when they set no compression.
+pub(crate) fn new_table_defaults(defaults: Option<&ColumnOptions>) -> ColumnOptions {
+    let mut defaults = defaults.cloned().unwrap_or_default();
+    defaults.compression.get_or_insert(Compression::DEFAULT);
+    defaults
+}
 
 /// How a write treats the table at its uri.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,7 +82,8 @@ pub struct WriteOptions {
     /// default is about 32 MiB of 8-byte values.
     pub max_values_per_group: usize,
     /// Encoding defaults for the columns of a new table. The table stores
-    /// them and gives them to each column that a later write adds.
+    /// them and gives them to each column that a later write adds. Without
+    /// a compression, a new table gets [`Compression::DEFAULT`].
     /// For an existing table, they must be `None` or equal to the stored defaults.
     pub column_defaults: Option<ColumnOptions>,
     /// Encoding options per column name, over the defaults. They apply when
@@ -197,13 +232,16 @@ async fn write_all(
 }
 
 /// The stored column defaults. Fails when `options` has other defaults.
+/// Defaults that a new table gets from `options` are equal.
 pub(crate) fn table_defaults(dataset: &Dataset, options: &WriteOptions) -> Result<ColumnOptions> {
     let stored = column_defaults(dataset)?;
     match &options.column_defaults {
-        Some(defaults) if *defaults != stored => Err(Error::InvalidArgument(
-            "the table has other column defaults, use set_column_defaults to change them"
-                .to_string(),
-        )),
+        Some(defaults) if *defaults != stored && new_table_defaults(Some(defaults)) != stored => {
+            Err(Error::InvalidArgument(
+                "the table has other column defaults, use set_column_defaults to change them"
+                    .to_string(),
+            ))
+        }
         _ => Ok(stored),
     }
 }

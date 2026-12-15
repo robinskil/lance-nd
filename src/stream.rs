@@ -7,12 +7,12 @@ use lance::dataset::{WriteMode, WriteParams};
 use lance::io::ObjectStoreParams;
 use lance::table::format::Fragment;
 use lance_core::datatypes::Schema as LanceSchema;
+use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
-use crate::write::FILE_VERSION;
 
 /// The batches that wait in the queue of a fragment stream.
 const QUEUE: usize = 2;
@@ -35,13 +35,15 @@ pub(crate) struct FragmentStream {
 impl FragmentStream {
     /// Start a write of batches of `schema` to the table at `uri`.
     /// `projected` has the Lance fields of `schema`, with the field ids of
-    /// the table. Must run on a Tokio runtime.
+    /// the table. `version` is the Lance file version of the table. Must
+    /// run on a Tokio runtime.
     pub(crate) fn open(
         uri: String,
         schema: SchemaRef,
         projected: LanceSchema,
         store_params: Option<ObjectStoreParams>,
         buffer_bytes: usize,
+        version: LanceFileVersion,
     ) -> Self {
         let leaves = projected
             .fields_pre_order()
@@ -50,7 +52,7 @@ impl FragmentStream {
         let buffer = (buffer_bytes as u64).max(leaves as u64 * MIN_LEAF_BUFFER);
         let params = WriteParams {
             mode: WriteMode::Append,
-            data_storage_version: Some(FILE_VERSION),
+            data_storage_version: Some(version),
             // One stream is one data file: Lance must not start a second.
             max_rows_per_file: u32::MAX as usize,
             store_params,

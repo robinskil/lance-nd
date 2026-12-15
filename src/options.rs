@@ -13,6 +13,7 @@ use lance::Dataset;
 
 use crate::error::{Error, Result};
 use crate::format::check_format;
+use crate::write::{check_file_version, table_file_version};
 
 // The keys of `lance_encoding::constants`.
 const COMPRESSION_KEY: &str = "lance-encoding:compression";
@@ -46,6 +47,18 @@ pub enum Compression {
         /// The Zstandard compression level.
         level: Option<i32>,
     },
+    /// Pcodec compression of floating point values. Other values keep the
+    /// encoding that Lance selects. Needs Lance file version 2.3. Lance
+    /// selects the level, from 0 to 12, when `level` is `None`.
+    Pcodec {
+        /// The pcodec compression level.
+        level: Option<i32>,
+    },
+}
+
+impl Compression {
+    /// The compression of the new tables when the column defaults set none.
+    pub const DEFAULT: Compression = Compression::Pcodec { level: None };
 }
 
 /// The page layout of a column.
@@ -116,18 +129,36 @@ impl ColumnOptions {
         }
     }
 
-    /// The Lance metadata for the leaf fields of a column.
+    /// `true` when the options need Lance file version 2.3 or later.
+    pub(crate) fn needs_v2_3(&self) -> bool {
+        matches!(self.compression, Some(Compression::Pcodec { .. }))
+    }
+
+    /// The Lance metadata for a leaf field of a column with values of
+    /// `data_type`. Pcodec applies only to floating point values.
+    pub(crate) fn leaf_metadata_for(&self, data_type: &DataType) -> HashMap<String, String> {
+        let mut metadata = self.leaf_metadata();
+        if self.needs_v2_3() && !data_type.is_floating() {
+            metadata.remove(COMPRESSION_KEY);
+            metadata.remove(COMPRESSION_LEVEL_KEY);
+        }
+        metadata
+    }
+
+    /// The Lance metadata for the leaf fields of a column, for each value type.
     pub(crate) fn leaf_metadata(&self) -> HashMap<String, String> {
         let mut metadata = HashMap::new();
+        let leveled = |metadata: &mut HashMap<String, String>, codec, level: Option<i32>| {
+            insert(metadata, COMPRESSION_KEY, codec);
+            if let Some(level) = level {
+                insert(metadata, COMPRESSION_LEVEL_KEY, &level.to_string());
+            }
+        };
         match self.compression {
             Some(Compression::None) => insert(&mut metadata, COMPRESSION_KEY, "none"),
             Some(Compression::Lz4) => insert(&mut metadata, COMPRESSION_KEY, "lz4"),
-            Some(Compression::Zstd { level }) => {
-                insert(&mut metadata, COMPRESSION_KEY, "zstd");
-                if let Some(level) = level {
-                    insert(&mut metadata, COMPRESSION_LEVEL_KEY, &level.to_string());
-                }
-            }
+            Some(Compression::Zstd { level }) => leveled(&mut metadata, "zstd", level),
+            Some(Compression::Pcodec { level }) => leveled(&mut metadata, "pcodec", level),
             None => {}
         }
         let mode = self.byte_stream_split.map(|mode| match mode {
@@ -182,6 +213,7 @@ impl ColumnOptions {
                 "none" => Ok(Compression::None),
                 "lz4" => Ok(Compression::Lz4),
                 "zstd" => Ok(Compression::Zstd { level }),
+                "pcodec" => Ok(Compression::Pcodec { level }),
                 _ => Err(invalid(COMPRESSION_KEY, v)),
             })
             .transpose()?;
@@ -222,10 +254,12 @@ pub fn column_defaults(dataset: &Dataset) -> Result<ColumnOptions> {
     ColumnOptions::from_table_metadata(&dataset.schema().metadata)
 }
 
-/// Replace the column defaults of the table. Existing columns keep their encoding.
+/// Replace the column defaults of the table. Existing columns keep their
+/// encoding. Fails for pcodec when the table has a Lance file version below 2.3.
 #[tracing::instrument(skip_all, fields(uri = %dataset.uri()), err)]
 pub async fn set_column_defaults(dataset: &mut Dataset, defaults: &ColumnOptions) -> Result<()> {
     check_format(dataset)?;
+    check_file_version(table_file_version(dataset), [defaults])?;
     let mut values = defaults.to_table_metadata();
     let entries: Vec<(String, Option<String>)> = KEYS
         .iter()
@@ -254,8 +288,7 @@ pub(crate) fn with_column_options(
                 Some(options) => options.or(defaults),
                 None => defaults.clone(),
             };
-            let leaf = options.leaf_metadata();
-            let mut field = with_leaf_metadata(field, &leaf);
+            let mut field = with_leaf_metadata(field, &options);
             let mut metadata = field.metadata().clone();
             metadata.extend(options.root_metadata());
             field.set_metadata(metadata);
@@ -265,19 +298,31 @@ pub(crate) fn with_column_options(
     Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
-/// `field` with `leaf` added to the metadata of each leaf field.
-fn with_leaf_metadata(field: &Field, leaf: &HashMap<String, String>) -> Field {
+/// `leaf` after a change of its value type: without a compression, it gets
+/// the leaf metadata of `defaults` when they need pcodec for its type.
+pub(crate) fn with_default_compression(leaf: Field, defaults: &ColumnOptions) -> Field {
+    let keep = !defaults.needs_v2_3()
+        || !leaf.data_type().is_floating()
+        || leaf.metadata().contains_key(COMPRESSION_KEY);
+    match keep {
+        true => leaf,
+        false => with_leaf_metadata(&leaf, defaults),
+    }
+}
+
+/// `field` with the leaf metadata of `options` added to each leaf field.
+pub(crate) fn with_leaf_metadata(field: &Field, options: &ColumnOptions) -> Field {
     let data_type = match field.data_type() {
         DataType::Struct(children) => DataType::Struct(
             children
                 .iter()
-                .map(|child| with_leaf_metadata(child, leaf))
+                .map(|child| with_leaf_metadata(child, options))
                 .collect(),
         ),
-        DataType::List(item) => DataType::List(Arc::new(with_leaf_metadata(item, leaf))),
-        _ => {
+        DataType::List(item) => DataType::List(Arc::new(with_leaf_metadata(item, options))),
+        data_type => {
             let mut metadata = field.metadata().clone();
-            metadata.extend(leaf.clone());
+            metadata.extend(options.leaf_metadata_for(data_type));
             return field.clone().with_metadata(metadata);
         }
     };

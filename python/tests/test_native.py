@@ -83,3 +83,16 @@ def test_options_are_accepted(table_uri, nd_batch):
     )
     writer.write(nd_batch)
     assert writer.finish().count_rows() == 1
+
+
+def test_pcodec_is_accepted(table_uri, nd_batch):
+    writer = Writer.create(
+        table_uri, column_defaults={"compression": "pcodec", "compression_level": 4}
+    )
+    writer.write(nd_batch)
+    assert writer.finish().count_rows() == 1
+
+
+def test_compression_level_needs_a_leveled_codec(table_uri):
+    with pytest.raises(ValueError, match="'zstd' or 'pcodec'"):
+        Writer.create(table_uri, column_defaults={"compression": "lz4", "compression_level": 1})

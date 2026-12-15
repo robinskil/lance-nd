@@ -611,7 +611,10 @@ fn parse_options(options: &Bound<'_, PyDict>) -> PyResult<ColumnOptions> {
                     "none" => Compression::None,
                     "lz4" => Compression::Lz4,
                     "zstd" => Compression::Zstd { level: None },
-                    other => return Err(invalid(&key, other, "'none', 'lz4' or 'zstd'")),
+                    "pcodec" => Compression::Pcodec { level: None },
+                    other => {
+                        return Err(invalid(&key, other, "'none', 'lz4', 'zstd' or 'pcodec'"));
+                    }
                 });
             }
             "compression_level" => level = Some(value.extract()?),
@@ -643,9 +646,12 @@ fn parse_options(options: &Bound<'_, PyDict>) -> PyResult<ColumnOptions> {
             Some(Compression::Zstd { .. }) => {
                 parsed.compression = Some(Compression::Zstd { level: Some(level) });
             }
+            Some(Compression::Pcodec { .. }) => {
+                parsed.compression = Some(Compression::Pcodec { level: Some(level) });
+            }
             _ => {
                 return Err(PyValueError::new_err(
-                    "compression_level needs compression 'zstd'",
+                    "compression_level needs compression 'zstd' or 'pcodec'",
                 ));
             }
         }

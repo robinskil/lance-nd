@@ -16,6 +16,7 @@ use super::source::{open_narrow, project_positions};
 use crate::error::Result;
 use crate::schema::{conform_batch, fill_hidden_nulls};
 use crate::stream::FragmentStream;
+use crate::write::table_file_version;
 
 /// The bytes on disk of the rows of one read step in a compaction. Unit
 /// tests use a small step, so that they read in several steps.
@@ -167,6 +168,7 @@ impl PartWriter<'_> {
                 self.lance_schema.clone(),
                 self.dataset.store_params().cloned(),
                 WRITE_BUFFER_MEMORY,
+                table_file_version(self.dataset),
             )
         });
         stream.send(batch).await

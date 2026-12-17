@@ -141,6 +141,14 @@ class Table:
         batches that the scan reads.
         """
 
+    def take(self, offsets: list[int], project: list[str] | None = None) -> list[NdRecordBatch]:
+        """Read the datasets at ``offsets``, in the order given.
+
+        The offset of a dataset is its position in a scan without a filter.
+        An offset can repeat. ``project`` works as in ``scan``. All datasets
+        of one call are in memory at once.
+        """
+
     def widen(self, variable: str, to: pa.DataType) -> None:
         """Change the value type of ``variable`` to the wider type ``to``.
 

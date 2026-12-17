@@ -12,6 +12,7 @@
 //! - [`NdWriter`]: write in several calls and commit once.
 //! - [`scan()`]: read a stream of nd record batches, with a projection and
 //!   filters. [`prune_filter()`] shows how a filter on values uses the stats.
+//! - [`take()`]: read rows by their offset, in any order.
 //! - [`delete()`], [`compact()`] and [`cleanup_old_versions()`]: delete rows and
 //!   reclaim space.
 //! - [`versions()`], [`checkout()`] and [`restore()`]: read and restore earlier versions.
@@ -57,7 +58,7 @@ pub use options::{
     set_column_defaults,
 };
 pub use prune::prune_filter;
-pub use scan::{NdScanner, scan, variables};
+pub use scan::{NdScanner, scan, take, variables};
 pub use stats::{STATS_PREFIX, has_stats, stats_column, stats_variable};
 pub use store::StorageOptions;
 pub use versions::{TableVersion, checkout, restore, versions};

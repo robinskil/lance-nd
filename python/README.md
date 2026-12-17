@@ -63,6 +63,9 @@ table = lance_nd.open("data.lance")
 for batch in table.scan(filter="__global_attrs__.title = 'a'", prune="sst.values > 300"):
     ds = batch.to_xarray()               # an nd_arrow_array.NdRecordBatch
 
+# Read datasets by their position in the scan, in any order.
+third, first = table.take([2, 0])
+
 # Give a variable a wider type. Only its column and its stats are written again.
 table.widen("sst", pa.float64())
 

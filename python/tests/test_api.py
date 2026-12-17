@@ -280,6 +280,26 @@ def test_scan_errors(ocean):
         ocean.scan(filter="nope = 1 AND")
 
 
+def test_take_reads_datasets_in_the_given_order(ocean):
+    taken = ocean.take([2, 0, 2])
+    assert all(isinstance(batch, NdRecordBatch) for batch in taken)
+    assert titles(taken) == ["c", "a", "c"]
+    assert taken[0]["sst"].to_numpy().tolist() == [3.0]
+    projected = ocean.take([1], project=[])
+    assert projected[0].keys() == []
+    assert titles(projected) == ["b"]
+    assert ocean.take([]) == []
+
+
+def test_take_errors(ocean):
+    with pytest.raises(LanceNdError):
+        ocean.take([3])
+    with pytest.raises(LanceNdError):
+        ocean.take([0], project=["sst.attrs.units"])
+    with pytest.raises(OverflowError):
+        ocean.take([-1])
+
+
 def test_scan_keeps_the_case_of_names(table_uri):
     ds = xr.Dataset({"TEMP": (("n",), np.array([1.0, 9.0]))}, attrs={"title": "a"})
     with lance_nd.create(table_uri, stats=True) as writer:

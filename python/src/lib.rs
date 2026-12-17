@@ -22,7 +22,7 @@ use lance_nd::encode_rows;
 use lance_nd::has_stats;
 use lance_nd::{
     ByteStreamSplit, Casting, ColumnOptions, CompactOptions, Compression, NdWriter,
-    StructuralEncoding, WriteMode, WriteOptions, scan, variables,
+    StructuralEncoding, WriteMode, WriteOptions, scan, take, variables,
 };
 use nd_arrow_array::NdRecordBatch;
 use pyo3::create_exception;
@@ -406,6 +406,28 @@ impl Table {
         Ok(Scanner {
             rows: Mutex::new(Some(rows)),
         })
+    }
+
+    /// Read the datasets at `offsets`, in the order given.
+    ///
+    /// The offset of a dataset is its position in a scan without a filter.
+    #[pyo3(signature = (offsets, project = None))]
+    fn take(
+        &self,
+        py: Python<'_>,
+        offsets: Vec<u64>,
+        project: Option<Vec<String>>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let names: Option<Vec<&str>> = project
+            .as_ref()
+            .map(|p| p.iter().map(String::as_str).collect());
+        let rows = block_on(py, take(&self.dataset, &offsets, names.as_deref())).map_err(to_py)?;
+        rows.iter()
+            .map(|row| {
+                let batch = encode_rows(std::slice::from_ref(row)).map_err(to_py)?;
+                to_nd_batch(py, batch)
+            })
+            .collect()
     }
 
     /// Change the value type of `variable` to the wider type `to`.

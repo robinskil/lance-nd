@@ -7,7 +7,7 @@ use futures::{StreamExt, stream};
 use lance::Dataset;
 use lance_nd::{
     ByteStreamSplit, ColumnOptions, Compression, Error, StructuralEncoding, WriteMode,
-    WriteOptions, append, column_defaults, scan, set_column_defaults, variables, write,
+    WriteOptions, append, column_defaults, scan, set_column_defaults, take, variables, write,
 };
 use nd_arrow_array::{Attributes, Dimensions, NdArrowArray, NdRecordBatch};
 
@@ -630,6 +630,91 @@ async fn projection_takes_whole_variables() {
         .err();
     let message = error.unwrap().to_string();
     assert!(message.contains("whole"), "{message}");
+}
+
+#[tokio::test]
+async fn take_reads_rows_in_the_given_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected: Vec<NdRecordBatch> = (0..300).map(varied).collect();
+    let options = WriteOptions {
+        max_rows_per_group: 64,
+        ..ordered()
+    };
+    let dataset = write(&uri(&dir), rows(expected.clone()), &options)
+        .await
+        .unwrap();
+    assert!(dataset.get_fragments().len() > 1);
+
+    // Offsets cross fragments, go back and repeat.
+    let offsets = [299, 0, 150, 64, 0, 63, 200];
+    let read = take(&dataset, &offsets, None).await.unwrap();
+    assert_eq!(read.len(), offsets.len());
+    for (actual, &offset) in read.iter().zip(&offsets) {
+        assert_same(actual, &expected[offset as usize]);
+    }
+
+    let projected = take(&dataset, &[3, 1], Some(&["var03"])).await.unwrap();
+    for (actual, offset) in projected.iter().zip([3, 1]) {
+        assert_eq!(
+            actual.column_by_name("var03"),
+            expected[offset].column_by_name("var03")
+        );
+        assert!(actual.num_columns() <= 1);
+        assert_eq!(actual.attributes(), expected[offset].attributes());
+    }
+
+    assert!(take(&dataset, &[], None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn take_offsets_follow_the_scan_order_after_a_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let batches = (0..6)
+        .map(|i| sea_surface(2, 3, 280.0, &format!("t{i}")))
+        .collect();
+    let mut dataset = write(&uri(&dir), rows(batches), &ordered()).await.unwrap();
+    lance_nd::delete(&mut dataset, "__global_attrs__.title = 't1'")
+        .await
+        .unwrap();
+    let scanned = scan(&dataset).project(&[]).try_collect().await.unwrap();
+    let taken = take(&dataset, &[4, 0, 1], Some(&[])).await.unwrap();
+    for (actual, offset) in taken.iter().zip([4, 0, 1]) {
+        assert_eq!(actual.num_columns(), 0);
+        assert_eq!(actual.attributes(), scanned[offset].attributes());
+    }
+    assert_eq!(
+        taken[2].attributes(),
+        &Attributes::new().with("title", "t2")
+    );
+}
+
+#[tokio::test]
+async fn take_without_global_attributes_and_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let batches = vec![stations(vec![1.0]), stations(vec![2.0, 3.0])];
+    let dataset = write(&uri(&dir), rows(batches), &ordered()).await.unwrap();
+    let taken = take(&dataset, &[1, 1, 0], Some(&[])).await.unwrap();
+    assert_eq!(taken.len(), 3);
+    assert!(taken.iter().all(|row| row.num_columns() == 0));
+}
+
+#[tokio::test]
+async fn take_rejects_bad_offsets_and_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    let batches = vec![sea_surface(2, 3, 280.0, "a"), sea_surface(2, 3, 290.0, "b")];
+    let dataset = write(&uri(&dir), rows(batches), &ordered()).await.unwrap();
+    for projection in [None, Some(&[][..])] {
+        match take(&dataset, &[0, 2], projection).await {
+            Err(Error::InvalidArgument(message)) => {
+                assert!(message.contains('2'), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    match take(&dataset, &[0], Some(&["sst.attrs.units"])).await {
+        Err(Error::InvalidArgument(message)) => assert!(message.contains("whole"), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

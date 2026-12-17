@@ -1,8 +1,12 @@
-//! Pcodec for floating point values, and the Lance file version of a table.
+//! Pcodec for floating point values, Zstandard for integer, time and
+//! attribute values, and the Lance file version of a table.
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Float32Array, Float64Array, Int32Array, RecordBatchIterator};
+use arrow::array::{
+    ArrayRef, Float32Array, Float64Array, Int32Array, RecordBatchIterator, StringArray,
+    TimestampNanosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use futures::stream;
 use lance::Dataset;
@@ -88,6 +92,40 @@ fn split_leaves(
     )
 }
 
+/// The metadata `key` of each leaf of column `name`, by its path, such as
+/// `values.item` or `attrs.units`.
+fn by_path(dataset: &Dataset, name: &str, key: &str) -> Vec<(String, Option<String>)> {
+    fn walk(field: &Field, path: String, key: &str, out: &mut Vec<(String, Option<String>)>) {
+        match field.data_type() {
+            DataType::Struct(children) => {
+                for child in children {
+                    let path = match path.is_empty() {
+                        true => child.name().clone(),
+                        false => format!("{path}.{}", child.name()),
+                    };
+                    walk(child, path, key, out);
+                }
+            }
+            DataType::List(item) => walk(item, format!("{path}.item"), key, out),
+            _ => out.push((path, field.metadata().get(key).cloned())),
+        }
+    }
+    let schema = Schema::from(dataset.schema());
+    let mut out = Vec::new();
+    walk(
+        schema.field_with_name(name).unwrap(),
+        String::new(),
+        key,
+        &mut out,
+    );
+    out.sort();
+    out
+}
+
+fn some(codec: &str) -> Option<String> {
+    Some(codec.to_string())
+}
+
 /// The Lance file version of the table and of each of its data files.
 fn file_versions(dataset: &Dataset) -> (String, Vec<String>) {
     let table = dataset
@@ -143,13 +181,17 @@ async fn new_tables_use_pcodec_for_float_values() {
         column_defaults(&dataset).unwrap().compression,
         Some(Compression::Pcodec { level: None })
     );
-    let (floats, others) = split_leaves(&dataset, "f", COMPRESSION);
-    assert_eq!(floats, vec![Some("pcodec".to_string())]);
-    assert!(!others.is_empty());
-    assert!(others.iter().all(Option::is_none), "{others:?}");
-    let (floats, others) = split_leaves(&dataset, "i", COMPRESSION);
-    assert!(floats.is_empty());
-    assert!(others.iter().all(Option::is_none), "{others:?}");
+    // Integer, time and attribute leaves get zstd. Lance selects the encoding of strings.
+    let expected = |values: &str| {
+        vec![
+            ("attrs.units".to_string(), some("zstd")),
+            ("dim_names.item".to_string(), None),
+            ("dim_sizes.item".to_string(), some("zstd")),
+            ("values.item".to_string(), some(values)),
+        ]
+    };
+    assert_eq!(by_path(&dataset, "f", COMPRESSION), expected("pcodec"));
+    assert_eq!(by_path(&dataset, "i", COMPRESSION), expected("zstd"));
 
     let read: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
     assert_eq!(read.len(), 2);
@@ -160,6 +202,42 @@ async fn new_tables_use_pcodec_for_float_values() {
                 written.column_by_name(name).unwrap().values()
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn strings_and_global_attributes_keep_the_lance_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut batch = row(vec![
+        ("flag", Arc::new(StringArray::from(vec!["R", "D", "A"]))),
+        (
+            "time",
+            Arc::new(TimestampNanosecondArray::from(vec![0i64, 600, 1200])),
+        ),
+    ]);
+    batch = batch.with_attributes(Attributes::new().with("title", "a").with("count", 3i64));
+    let dataset = write(&uri(&dir), rows(vec![batch.clone()]), &ordered())
+        .await
+        .unwrap();
+    let leaves = by_path(&dataset, "flag", COMPRESSION);
+    assert!(
+        leaves.contains(&("values.item".to_string(), None)),
+        "{leaves:?}"
+    );
+    let leaves = by_path(&dataset, "time", COMPRESSION);
+    assert!(
+        leaves.contains(&("values.item".to_string(), some("zstd"))),
+        "{leaves:?}"
+    );
+    let global = by_path(&dataset, "__global_attrs__", COMPRESSION);
+    assert!(global.contains(&("title".to_string(), None)), "{global:?}");
+
+    let read: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
+    for name in ["flag", "time"] {
+        assert_eq!(
+            read[0].column_by_name(name).unwrap().values(),
+            batch.column_by_name(name).unwrap().values()
+        );
     }
 }
 
@@ -293,9 +371,15 @@ async fn a_widen_to_float_gets_pcodec() {
         .await
         .unwrap();
     widen(&mut dataset, "i", &DataType::Float64).await.unwrap();
-    let (floats, others) = split_leaves(&dataset, "i", COMPRESSION);
-    assert_eq!(floats, vec![Some("pcodec".to_string())]);
-    assert!(others.iter().all(Option::is_none), "{others:?}");
+    let leaves = by_path(&dataset, "i", COMPRESSION);
+    assert!(
+        leaves.contains(&("values.item".to_string(), some("pcodec"))),
+        "{leaves:?}"
+    );
+    assert!(
+        leaves.contains(&("attrs.units".to_string(), some("zstd"))),
+        "{leaves:?}"
+    );
     let read: Vec<NdRecordBatch> = scan(&dataset).try_collect().await.unwrap();
     let expected: ArrayRef = Arc::new(Float64Array::from_iter_values((0..1000).map(f64::from)));
     assert_eq!(read[0].column_by_name("i").unwrap().values(), &expected);

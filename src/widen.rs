@@ -156,8 +156,7 @@ fn map_children(field: &Field, retype: impl Fn(&Field) -> DataType) -> Field {
 fn with_value_type(field: &Field, to: &DataType, defaults: &ColumnOptions) -> Field {
     map_children(field, |child| match child.data_type() {
         DataType::List(item) if child.name() == VALUES_FIELD => {
-            let item = item.as_ref().clone().with_data_type(to.clone());
-            DataType::List(Arc::new(with_default_compression(item, defaults)))
+            DataType::List(Arc::new(with_default_compression(item, to, defaults)))
         }
         other => other.clone(),
     })

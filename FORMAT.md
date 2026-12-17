@@ -85,8 +85,10 @@ append uses the encoding of the column.
 A leaf field is a field that is not a struct or a list, for example the
 `item` field of `values`. Each leaf of a column gets the same keys, with one
 exception: `pcodec` and its level go only to leaves of a floating point
-type. The other leaves get no compression key, so Lance selects their
-encoding. `pcodec` needs file version 2.3.
+type. With `pcodec`, the leaves of an integer or time type, and the leaves
+below `attrs`, get `zstd` without a level. The other leaves get no
+compression key, so Lance selects their encoding. `pcodec` needs file
+version 2.3.
 
 The column defaults are table schema metadata keys. Each key is the prefix
 `lance_nd.column_defaults.` plus one key of the table above, for example

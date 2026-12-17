@@ -26,8 +26,9 @@ class ColumnOptions(TypedDict, total=False):
     """Encoding options of one column. A missing key keeps the Lance default.
 
     A new table without a compression in its column defaults gets "pcodec".
-    "pcodec" compresses floating point values only, and needs Lance file
-    version 2.3. Other values keep the encoding that Lance selects.
+    "pcodec" compresses floating point values, and needs Lance file version
+    2.3. With "pcodec", integer and time values, and the attributes of the
+    variables, get "zstd". Other values keep the encoding that Lance selects.
     """
 
     compression: Literal["none", "lz4", "zstd", "pcodec"]

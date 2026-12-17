@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
 use lance::Dataset;
+use nd_arrow_array::extension::ATTRS_FIELD;
 
 use crate::error::{Error, Result};
 use crate::format::check_format;
@@ -47,9 +48,11 @@ pub enum Compression {
         /// The Zstandard compression level.
         level: Option<i32>,
     },
-    /// Pcodec compression of floating point values. Other values keep the
-    /// encoding that Lance selects. Needs Lance file version 2.3. Lance
-    /// selects the level, from 0 to 12, when `level` is `None`.
+    /// Pcodec compression of floating point values. Integer and time values,
+    /// and the attributes of the variables, get Zstandard. Other values keep
+    /// the encoding that Lance selects. Needs Lance file version 2.3. Lance
+    /// selects the level, from 0 to 12, when `level` is `None`. The level
+    /// applies to pcodec only.
     Pcodec {
         /// The pcodec compression level.
         level: Option<i32>,
@@ -134,13 +137,24 @@ impl ColumnOptions {
         matches!(self.compression, Some(Compression::Pcodec { .. }))
     }
 
-    /// The Lance metadata for a leaf field of a column with values of
-    /// `data_type`. Pcodec applies only to floating point values.
-    pub(crate) fn leaf_metadata_for(&self, data_type: &DataType) -> HashMap<String, String> {
+    /// The Lance metadata for a leaf field of type `data_type`. `attribute`
+    /// is `true` for a leaf in the attributes of a variable. Pcodec applies
+    /// only to floating point values. With pcodec, integer and time values
+    /// and other attribute values get Zstandard, and other leaves get no
+    /// compression key.
+    pub(crate) fn leaf_metadata_for(
+        &self,
+        data_type: &DataType,
+        attribute: bool,
+    ) -> HashMap<String, String> {
         let mut metadata = self.leaf_metadata();
         if self.needs_v2_3() && !data_type.is_floating() {
             metadata.remove(COMPRESSION_KEY);
             metadata.remove(COMPRESSION_LEVEL_KEY);
+            // Lance has no pcodec for these, and its default leaves them almost raw.
+            if data_type.is_integer() || data_type.is_temporal() || attribute {
+                insert(&mut metadata, COMPRESSION_KEY, "zstd");
+            }
         }
         metadata
     }
@@ -298,31 +312,55 @@ pub(crate) fn with_column_options(
     Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
-/// `leaf` after a change of its value type: without a compression, it gets
-/// the leaf metadata of `defaults` when they need pcodec for its type.
-pub(crate) fn with_default_compression(leaf: Field, defaults: &ColumnOptions) -> Field {
-    let keep = !defaults.needs_v2_3()
-        || !leaf.data_type().is_floating()
-        || leaf.metadata().contains_key(COMPRESSION_KEY);
-    match keep {
-        true => leaf,
-        false => with_leaf_metadata(&leaf, defaults),
+/// The value leaf `leaf` with the type `to`. A leaf with the default
+/// compression of its old type gets the default compression of `to`.
+pub(crate) fn with_default_compression(
+    leaf: &Field,
+    to: &DataType,
+    defaults: &ColumnOptions,
+) -> Field {
+    let retyped = leaf.clone().with_data_type(to.clone());
+    let old = defaults.leaf_metadata_for(leaf.data_type(), false);
+    let compression = |metadata: &HashMap<String, String>| metadata.get(COMPRESSION_KEY).cloned();
+    if !defaults.needs_v2_3() || compression(leaf.metadata()) != compression(&old) {
+        return retyped;
     }
+    let mut metadata = leaf.metadata().clone();
+    metadata.remove(COMPRESSION_KEY);
+    metadata.remove(COMPRESSION_LEVEL_KEY);
+    metadata.extend(defaults.leaf_metadata_for(to, false));
+    retyped.with_metadata(metadata)
 }
 
-/// `field` with the leaf metadata of `options` added to each leaf field.
+/// The column `field` with the leaf metadata of `options` added to each leaf field.
 pub(crate) fn with_leaf_metadata(field: &Field, options: &ColumnOptions) -> Field {
     let data_type = match field.data_type() {
         DataType::Struct(children) => DataType::Struct(
             children
                 .iter()
-                .map(|child| with_leaf_metadata(child, options))
+                .map(|child| {
+                    let attribute = child.name() == ATTRS_FIELD;
+                    with_nested_leaf_metadata(child, options, attribute)
+                })
                 .collect(),
         ),
-        DataType::List(item) => DataType::List(Arc::new(with_leaf_metadata(item, options))),
+        _ => return with_nested_leaf_metadata(field, options, false),
+    };
+    field.clone().with_data_type(data_type)
+}
+
+/// `field` with the leaf metadata of `options`. `attribute` is `true` below
+/// the attributes of a variable.
+fn with_nested_leaf_metadata(field: &Field, options: &ColumnOptions, attribute: bool) -> Field {
+    let nested = |child: &Field| with_nested_leaf_metadata(child, options, attribute);
+    let data_type = match field.data_type() {
+        DataType::Struct(children) => {
+            DataType::Struct(children.iter().map(|child| nested(child)).collect())
+        }
+        DataType::List(item) => DataType::List(Arc::new(nested(item))),
         data_type => {
             let mut metadata = field.metadata().clone();
-            metadata.extend(options.leaf_metadata_for(data_type));
+            metadata.extend(options.leaf_metadata_for(data_type, attribute));
             return field.clone().with_metadata(metadata);
         }
     };
